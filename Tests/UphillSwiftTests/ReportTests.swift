@@ -89,3 +89,33 @@ extension ReportTests {
     }
   }
 }
+
+extension ReportTests {
+  func testGroupScoresUseOnlyBudgetedMetrics() throws {
+    var report = Report(app: "App", device: "VM", build: "Release")
+    try report.append([
+      Metric("Startup", "First", 100, "ms", target: 100),
+      Metric("Startup", "Ready", 200, "ms", target: 100),
+      Metric("Startup", "Wait", 800, "ms"),
+      Metric("Footprint", "Bundle", 0.0018, "MB")
+    ])
+    let html = report.html(["Startup / Ready": 40])
+    XCTAssertTrue(html.contains("stroke-dasharray=\"70 100\""))
+    XCTAssertTrue(html.contains("1 of 2 over budget"))
+    XCTAssertTrue(html.contains("0.0018 MB"))
+    XCTAssertTrue(html.contains("<td>+40</td>"))
+    XCTAssertFalse(html.contains("href=\"#group-1\""))
+    XCTAssertTrue(html.contains("id=\"group-1\""))
+  }
+
+  func testPartialReportWithoutBudgets() throws {
+    var report = Report(app: "App", device: "VM", build: "Release")
+    report.errors = ["No <data>"]
+    try report.append([Metric("Network", "Bytes", 32, "B")])
+    let html = report.html([:])
+    XCTAssertTrue(html.contains("No &lt;data&gt;"))
+    XCTAssertTrue(html.contains("No budgets set"))
+    XCTAssertFalse(html.contains("<nav"))
+    XCTAssertFalse(html.contains("<th>Change</th>"))
+  }
+}
