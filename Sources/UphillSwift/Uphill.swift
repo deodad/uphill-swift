@@ -1,0 +1,141 @@
+import Foundation
+
+struct Options {
+  var project, app, baseline, field, result, budgets: URL?
+  var scheme, device, ready, scroll: String?
+  var runs = 3
+  var output: URL
+  var only = Set<String>()
+  var gate = false
+  var quality = false
+
+  init(_ arguments: [String], root: URL) throws {
+    output = root.appendingPathComponent(".uphill")
+    var it = arguments.makeIterator()
+    while let flag = it.next() {
+      func value() throws -> String {
+        guard let value = it.next(), !value.hasPrefix("--"), !value.isEmpty else { throw Failure("Missing value for \(flag)") }
+        return value
+      }
+      func path() throws -> URL { URL(fileURLWithPath: try value(), relativeTo: cwd).standardizedFileURL }
+      switch flag {
+      case "--project": project = try path()
+      case "--scheme": scheme = try value()
+      case "--app": app = try path()
+      case "--device": device = try value()
+      case "--output": output = try path()
+      case "--budgets": budgets = try path()
+      case "--baseline": baseline = try path()
+      case "--ready": ready = try value()
+      case "--scroll": scroll = try value()
+      case "--only": only.insert(try value())
+      case "--require-targets": gate = true
+      case "--quality": quality = true
+      case "--metrickit": field = try path()
+      case "--xcresult": result = try path()
+      case "--runs":
+        guard let n = Int(try value()), (1...30).contains(n) else { throw Failure("Choose 1–30 runs.") }
+        runs = n
+      default: throw Failure("Unknown option: \(flag). Try --help.")
+      }
+    }
+    guard !(app != nil && (project != nil || scheme != nil)) else { throw Failure("Choose --app or --project, not both.") }
+    if let baseline, baseline.standardizedFileURL == output.appendingPathComponent("report.json").standardizedFileURL {
+      throw Failure("Keep the baseline separate from the output. Use --output <new directory>.")
+    }
+  }
+}
+
+public enum Uphill {
+  public static func run(_ app: App = App()) {
+    let args = Array(CommandLine.arguments.dropFirst())
+    if args.contains("--help") || args.contains("-h") {
+      print("""
+      uphill-swift [--project App.xcodeproj --scheme App | --app path/to/App.app]
+      Run from an app directory on a Mac with Xcode 26+ and an iPhone simulator.
+      Builds Release and installs on a simulator. Use a test simulator and account.
+      --device NAME|UDID     Choose a simulator (default: booted iPhone or newest available)
+      --runs N               Samples per scenario (default 3, one is a smoke test)
+      --ready ID             Wait for an accessibility identifier after launch
+      --scroll ID            Measure a swipe up and down on this element
+      --only NAME            Select a suite, repeatable: \((["system"] + app.scenarios.map(\.name)).joined(separator: ", "))
+      --only probe           Run an instrumented app with UphillProbe.Trace.ifEnabled()
+      --quality              Also lint SwiftPM sources and run host tests with coverage
+      --budgets PATH         JSON of "Group / Name" to upper bound in displayed units
+      --baseline PATH        Compare with another report.json from this device and build mode
+      --output DIRECTORY     Write report.json and report.html (default .uphill)
+      --require-targets      Exit 2 for missed budgets, 1 for errors
+      --xcresult PATH        Read existing device XCTest performance results instead of building
+      --metrickit PATH       Read an exported MetricKit JSON payload instead of building
+      """)
+      return
+    }
+    do {
+      let options = try Options(args, root: app.root)
+      let baseline = try options.baseline.map { try JSONDecoder().decode(Report.self, from: Data(contentsOf: $0)) }
+      var report = try measure(app, options)
+      if let path = options.budgets {
+        let budgets = try JSONDecoder().decode([String: Double].self, from: Data(contentsOf: path))
+        try report.setBudgets(budgets)
+      }
+      let changes = try baseline.map { try report.compare($0) } ?? [:]
+      try report.write(to: options.output, changes: changes)
+      if !report.errors.isEmpty { exit(1) }
+      if options.gate && report.metrics.contains(where: \.missed) { exit(2) }
+    } catch {
+      FileHandle.standardError.write(Data("uphill-swift: \(error)\n".utf8))
+      exit(1)
+    }
+  }
+
+  static func measure(_ app: App, _ options: Options) throws -> Report {
+    var scenarios = app.scenarios
+    if options.only.contains("probe") { scenarios.append(Scenario("probe", environment: ["UPHILL_TRACE": "1"])) }
+    let names = Set(["system"] + scenarios.map(\.name))
+    guard options.only.isSubset(of: names) else { throw Failure("Choose a suite: \(names.sorted().joined(separator: ", ")).") }
+    try fm.createDirectory(at: options.output, withIntermediateDirectories: true)
+    if let result = options.result {
+      guard options.field == nil else { throw Failure("Analyze field and lab results separately.") }
+      return try importTests(result)
+    }
+    if let field = options.field { return try importField(field) }
+    let scratch = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: scratch) }
+    let (simulator, label) = try Simulator.select(options.device)
+    let lock = try SimulatorLock(simulator)
+    defer { withExtendedLifetime(lock) {} }
+    let product = try app.build(options, output: options.output)
+    print("Installing \(product.lastPathComponent) on \(label)…")
+    let (id, sizes) = try app.install(product, simulator: simulator, scratch: scratch)
+    let xcode = try execute("xcodebuild", ["-version"]).split(separator: "\n").joined(separator: " ")
+    let build = (options.app == nil ? "Release" : "Prebuilt") + " · " + architecture + " · " + xcode
+    var report = Report(app: id, device: label, build: build)
+    try report.append(sizes)
+    report.notes.append("Simulator values are for same-host comparisons, not device timings or App Store download sizes.")
+    if options.runs == 1 { report.notes.append("One sample. Repeat before drawing conclusions.") }
+    if options.only.isEmpty || options.only.contains("system") {
+      print("Running XCTest launch, resume and accessibility checks…")
+      do { try report.systemTests(simulator: simulator, config: app, options: options, scratch: scratch) }
+      catch { report.errors.append("XCTest: \(error)") }
+    }
+    for scenario in scenarios where options.only.isEmpty || options.only.contains(scenario.name) {
+      do {
+        var keys: Set<String>?
+        for index in 1...options.runs {
+          print("\(scenario.name) · \(index)/\(options.runs)")
+          let rows = try scenario.measure(appID: id, simulator: simulator, base: app.environment)
+          let current = Set(rows.map(\.key))
+          if let keys, keys != current { throw Failure("Measurements changed between runs.") }
+          keys = current
+          try report.append(rows, repeatRun: index > 1)
+        }
+      } catch { report.errors.append("\(scenario.name): \(error)") }
+    }
+    if options.quality {
+      do { try report.packageQuality(at: app.root) }
+      catch { report.errors.append("SwiftPM: \(error)") }
+    }
+    return report
+  }
+}

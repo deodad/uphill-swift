@@ -1,0 +1,3 @@
+import UphillSwift
+
+Uphill.run()
