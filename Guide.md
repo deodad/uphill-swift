@@ -86,6 +86,50 @@ The default is three locally and five with `CI=true` or `--require-targets`. An 
 
 For Swift packages, `--quality` also checks formatting and runs host tests with coverage. See `uphill-swift --help` for all options.
 
+## Verify one winner
+
+Use a study when you will try multiple implementations. The app owns the workload and correctness checks. Uphill owns the sequence of measurements. A study uses live simulator probes, not imported recordings, launch estimates or the overall score.
+
+1. **Freeze the benchmark.** Build a Release simulator app with [a probe](#custom-interactions). Keep fixtures deterministic. Reset data on every launch: installing another build does not clear the simulator’s app container. Use a dedicated simulator and the same benchmark code on both sides.
+2. **Explore.** Run `trial` for each candidate. Each measurement alternates the frozen base and candidate. A faster verdict is provisional. Review other costs and correctness before choosing. An index might make search faster but increase startup time or memory.
+3. **Confirm once.** Pick one provisional win by number. Uphill takes new measurements on the same simulator with the saved builds. It never pools trial and confirmation samples. The winner needs a fresh faster verdict and all checks must pass. Once confirmation starts, even an error, interruption or inconclusive result closes this study. Use `history` to inspect it; don't keep restarting studies until one wins.
+
+```sh
+uphill-swift start Reference.app --metric 'Responsiveness / Search' \
+  --match 'Quality / Ordered IDs' --tolerance-ms 5 --runs 12 --holdout rename
+uphill-swift trial Index.app
+uphill-swift trial IncrementalIndex.app
+uphill-swift history
+uphill-swift confirm 2
+```
+
+Only `start` takes measurement options. Choose `--device` there if needed. Supply the primary metric, a nonnegative tolerance in milliseconds and at least one distinct `--match` key. Use multiple keys if necessary. The default is 12 pairs per trial and another 12 for confirmation (6–30 allowed). The [paired comparison rules](#did-an-interaction-actually-get-faster) apply independently each time. A study does not correct for repeated studies or guarantee independent samples on one Mac.
+
+### Give confirmation a different case
+
+Without `--holdout`, confirmation repeats the workload with fresh processes. With `--holdout rename`, both apps must handle `UPHILL_CASE=rename` and acknowledge the case. For example, edit a cached contact before searching:
+
+```swift
+if ProcessInfo.processInfo.environment["UPHILL_CASE"] == "rename" {
+    contacts.rename(0, to: "Sam")
+    trace.recordCase("rename")
+}
+trace.begin("Search")
+let results = contacts.search("sam")
+trace.end("Search")
+trace.record(Metric("Quality", "Ordered IDs", results.map { Double($0.id) }, "id"))
+```
+
+Use stable IDs exactly representable as doubles, or the bytes of a deterministic digest of the output. Compare the actual result, not the input. Measure through the relevant UI update if that's what you intend to claim. A missing case marker, empty sample array, changed IDs or nonzero failure check invalidates the comparison. The [demo](Tests/Fixture/Fixture.swift) shows the same pattern with reordered data.
+
+### Evidence and ownership
+
+By default each command uses `.uphill/study`. Pass the same `--study DIRECTORY` to each command for a separate location. Start requires a new directory. The plan records the app, simulator ID, runtime, architecture, Xcode, metric, checks, tolerance, pair count, optional case and reference digest. The runner snapshots the reference and keeps provisional winners, so rebuilding in place is safe. Use ordinary simulator bundles without symlinks. Allow disk space for the snapshots.
+
+Each numbered trial and the confirmation have separate directories. Inspect `entry.json` for build and plan digests, `pairs.json` for completed captures, and `result.json` for the decision. Valid comparisons also write the usual reports. An interrupted attempt may have no result. Only `confirmation/result.json` with `decision: accepted` is a confirmed win. Trial and confirmation exit 0 for faster, 2 for slower, 3 for within tolerance or inconclusive, and 1 for invalid inputs, failures or incomplete measurements. Check the exit status before reading results.
+
+This is a local experiment log, not a sandbox. Digests catch accidental drift, but a writer with access to the files can rewrite the study. The case name is not secret. For independent evaluation, keep the harness and study on a trusted runner outside the optimizer’s writable checkout. Have the runner build the submitted code with the reviewed probe, expose only trial results and reserve confirmation for the reviewer. Archive the study privately; it includes binaries, identifiers and raw results. To compare future work to a confirmed build, start a new study with its saved `trial-N/Candidate.app`.
+
 ## Compare builds
 
 ### Did an interaction actually get faster?

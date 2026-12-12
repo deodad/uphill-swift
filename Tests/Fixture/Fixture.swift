@@ -32,8 +32,15 @@ struct TrailView: View {
       #else
       try? await Task.sleep(for: .milliseconds(80))
       #endif
-      trails = (1...40).map { "Trail \($0)" }
+      var ids = Array(1...40)
+      if ProcessInfo.processInfo.environment["UPHILL_CASE"] == "reorder" {
+        ids.swapAt(0, 1)
+        trace.recordCase("reorder")
+      }
+      trails = ids.map { "Trail \($0)" }
       trace.end("Load trails", budgetMS: 150)
+      let shown = trails.compactMap { Double($0.dropFirst(6)) }
+      trace.record(Metric("Quality", "Trail IDs", shown, "id"))
       trace.record(Metric("Quality", "Trail count", Double(trails.count), "count"))
       trace.record(Metric("Quality", "Missing trails", trails.count == 40 ? 0 : 1, "failures", target: 0))
       try? trace.finishBenchmarkAndExit()

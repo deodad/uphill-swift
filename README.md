@@ -5,13 +5,13 @@
 <h1 align="center">Uphill Swift</h1>
 
 <p align="center">
-  Find slow interactions in your iOS app. Measure what your fix changed.
+  Try changes to your iOS app. Verify the winner on fresh measurements.
 </p>
 
 <p align="center">
   <a href="#try-it-without-an-app">Demo</a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="#compare-builds">Compare builds</a> ·
+  <a href="#verify-a-winner">Verify a winner</a> ·
   <a href="Guide.md">Guide</a> ·
   <a href="SKILL.md">Agent skill</a>
 </p>
@@ -70,6 +70,24 @@ Set targets for the work someone waits for. Uphill Swift scores each group, then
 | What changed on a physical phone? | [Replay paired probe recordings](Guide.md#replay-measurements-from-a-phone), import a device `.xcresult` or read a MetricKit export. |
 | How do we keep a win? | [Commit project budgets and exact baselines](Guide.md#keep-exact-changes-reviewable). Use paired runs for timings, not a frozen stopwatch reading. |
 
+## Verify a winner
+
+If you try enough changes, one can look faster by luck. A **study** separates exploring changes from accepting one. You define what must stay true. A person or an agent can try as many implementations as needed. Only one gets a fresh confirmation.
+
+With two [instrumented simulator builds](Guide.md#custom-interactions):
+
+```sh
+uphill-swift start Before.app --metric 'Responsiveness / Search' \
+  --match 'Quality / Ordered IDs' --tolerance-ms 5
+uphill-swift trial After.app   # Repeat with other builds
+uphill-swift history           # Inspect the numbered trials
+uphill-swift confirm 1         # Choose once, then the study closes
+```
+
+A trial win is provisional. Confirmation reinstalls the saved builds, collects new pairs and checks the results again. A faster search that returns the wrong contacts fails the ID check, even if the count is correct. Add `--holdout rename` at the start to [exercise a separate case](Guide.md#verify-one-winner) during confirmation.
+
+Try `make study` in this checkout for a complete study using the bundled app. The demo reorders the trails for confirmation.
+
 ## Compare builds
 
 For startup, run `uphill-swift --compare-launch Before.app --app After.app`. For an interaction, add [UphillProbe to your benchmark target](Guide.md#custom-interactions). Have each build perform the action, report its duration and check the result.
@@ -82,7 +100,7 @@ uphill-swift --compare-probe Before.app --app After.app \
 
 Both must be simulator apps with the same bundle ID. Choose the smallest meaningful change first. The runner alternates install order and checks that each pair did the same work. It reports **faster**, **slower**, **within tolerance** or **inconclusive**. An invalid comparison gets no verdict. [Decision rules and exit codes](Guide.md#did-an-interaction-actually-get-faster)
 
-For an agent: “Read [SKILL.md](SKILL.md), measure the interaction I care about, make one change, and show whether it helped without changing the result.”
+For an agent: “Read [SKILL.md](SKILL.md), optimize the interaction in this study, and nominate a trial. Leave confirmation to me.”
 
 ## Development
 

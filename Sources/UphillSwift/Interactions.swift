@@ -156,16 +156,8 @@ extension Uphill {
       let (sim, label) = try Simulator.select(options.device)
       let lock = try SimulatorLock(sim)
       defer { withExtendedLifetime(lock) {} }
-      let version = try execute("xcodebuild", ["-version"]).split(separator: "\n").joined(separator: " ")
-      let scenario = Scenario("probe", environment: ["UPHILL_TRACE": "1"])
-      var launches = 0
-      recording = try ProbeRecording.collect(count: options.runs, app: id, device: label,
-                                             build: "Paired probes · " + architecture + " · " + version) { isBase in
-        if !options.compact { print("Pair \(launches / 2 + 1)/\(options.runs) · \(isBase ? "base" : "candidate")") }
-        launches += 1
-        _ = try simctl(["install", sim.udid, (isBase ? base : candidate).path])
-        return try scenario.measure(appID: id, simulator: sim, base: app.environment)
-      }
+      recording = try collectProbes(base, candidate, appID: id, simulator: sim, label: label, build: probeBuild(),
+                                    runs: options.runs, environment: app.environment, compact: options.compact)
       try readableJSON(recording).write(to: options.output.appendingPathComponent("pairs.json"), options: .atomic)
     }
     var report = try recording.analyze(metric: metric, match: options.match, tolerance: options.toleranceMS ?? 0)
@@ -175,5 +167,22 @@ extension Uphill {
       report.notes.append("Both simulator builds share app data. There is one fresh process per observation and no unmeasured warmup.")
     }
     return report
+  }
+}
+
+func probeBuild() throws -> String {
+  let version = try execute("xcodebuild", ["-version"]).split(separator: "\n").joined(separator: " ")
+  return "Paired probes · \(architecture) · \(version)"
+}
+
+func collectProbes(_ base: URL, _ candidate: URL, appID: String, simulator: Simulator, label: String,
+                   build: String, runs: Int, environment: [String: String], compact: Bool) throws -> ProbeRecording {
+  let scenario = Scenario("probe", environment: ["UPHILL_TRACE": "1"])
+  var launches = 0
+  return try ProbeRecording.collect(count: runs, app: appID, device: label, build: build) { isBase in
+    if !compact { print("Pair \(launches / 2 + 1)/\(runs) · \(isBase ? "base" : "candidate")") }
+    launches += 1
+    _ = try simctl(["install", simulator.udid, (isBase ? base : candidate).path])
+    return try scenario.measure(appID: appID, simulator: simulator, base: environment)
   }
 }
