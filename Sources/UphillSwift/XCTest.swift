@@ -52,6 +52,11 @@ extension Report {
         let id = metric.identifier ?? ""
         let unit = metric.unitOfMeasurement
         let samples = metric.measurements
+        let required = id.contains("Clock.time.monotonic") || id.hasSuffix(".physical_peak") ||
+          (id.contains("CPU-") && id.hasSuffix(".time"))
+        if required && samples.count != expected {
+          throw Failure("Incomplete \(context) measurement: \(metric.displayName) returned \(samples.count) of \(expected) samples.")
+        }
         if id.contains("Clock.time.monotonic") {
           seen.insert(context)
           try append([Metric(launch ? "Startup" : "Responsiveness", context + " · XCTest wall time", samples.map { $0 * 1000 }, "ms")])

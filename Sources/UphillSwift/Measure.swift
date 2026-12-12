@@ -13,7 +13,9 @@ extension Metric {
   var median: Double {
     let sorted = samples.sorted()
     guard !sorted.isEmpty else { return .nan }
-    return (sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2
+    let low = sorted[(sorted.count - 1) / 2], high = sorted[sorted.count / 2]
+    if low == high { return low }
+    return low / 2 + high / 2
   }
   var value: Double { unit == "failures" ? samples.max() ?? .nan : median }
   var missed: Bool { target.map { value > $0 } ?? false }
@@ -46,6 +48,8 @@ struct Report: Codable {
   let build: String
   let measuredAt: Date
   var metrics: [Metric] = []
+  var launchComparison: LaunchComparison?
+  var changes: [String: Double]?
   var notes: [String] = []
   var errors: [String] = []
 
@@ -94,6 +98,44 @@ extension Report {
       guard let limit = limits[m.key] else { return m }
       guard limit >= 0, limit.isFinite else { throw Failure("Invalid budget for \(m.key)") }
       return Metric(m.group, m.name, m.samples, m.unit, target: limit, advice: m.advice)
+    }
+  }
+}
+
+extension Report {
+  mutating func validate(baseline: Report?, requireTargets: Bool, requireSystem: Bool) -> [String: Double] {
+    if requireTargets {
+      let budgeted = Set(metrics.filter { $0.target != nil }.map(\.key))
+      if budgeted.isEmpty { errors.append("No targets to check. Supply --budgets with the metrics you want to enforce.") }
+      if requireSystem {
+        var missing = ["Efficiency / Resume · CPU time", "Efficiency / Resume · peak memory",
+                       "Footprint / Simulator bundle"].filter { !budgeted.contains($0) }
+        if budgeted.isDisjoint(with: ["Startup / Simulator first frame", "Startup / XCTest launch"]) {
+          missing.append("Startup / launch")
+        }
+        if !missing.isEmpty {
+          errors.append("Missing required measurements: \(missing.joined(separator: ", ")). Use --no-default-budgets with explicit limits to check a subset.")
+        }
+      }
+    }
+    guard let baseline else { return [:] }
+    do {
+      let changes = try compare(baseline)
+      if changes.isEmpty {
+        errors.append("No comparable samples. Match the metrics, units, budgets and run counts of the baseline.")
+      } else {
+        let unpaired = Set((metrics + baseline.metrics).map(\.key)).subtracting(changes.keys)
+        if !unpaired.isEmpty {
+          notes.append("Not compared: " + unpaired.sorted().joined(separator: ", "))
+          if requireTargets, (metrics + baseline.metrics).contains(where: { $0.target != nil && unpaired.contains($0.key) }) {
+            errors.append("Some budgeted metrics did not match the baseline. Compare the same samples or omit --baseline.")
+          }
+        }
+      }
+      return changes
+    } catch {
+      errors.append("Baseline: \(error)")
+      return [:]
     }
   }
 }

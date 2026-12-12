@@ -1,0 +1,21 @@
+set -eu
+cli=$1
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+"$cli" --help | grep -q -- '--compare-launch'
+echo '{"networkTransferMetrics":{"cumulativeWifiDownload":"100 kB"}}' > field.json
+echo '{"Field / networkTransferMetrics.cumulativeWifiDownload":100}' > pass.json
+echo '{"Field / networkTransferMetrics.cumulativeWifiDownload":80}' > fail.json
+check() {
+  expected=$1
+  shift
+  result=0
+  "$cli" --metrickit field.json --require-targets "$@" || result=$?
+  test "$result" = "$expected"
+  test -s .uphill/report.json && test -s .uphill/report.html
+}
+check 0 --budgets pass.json
+check 2 --budgets fail.json
+check 1
+grep -q 'No targets' .uphill/report.json

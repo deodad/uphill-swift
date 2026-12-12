@@ -3,6 +3,8 @@ import Foundation
 struct Options {
   var project, app, baseline, field, result, budgets: URL?
   var scheme, device, ready, scroll, deploymentTarget: String?
+  var compareLaunch: URL?
+  var toleranceMS: Double?
   var starterBudgets = true
   var runs = 3
   var output: URL
@@ -13,6 +15,7 @@ struct Options {
   init(_ arguments: [String], root: URL, environment: [String: String] = ProcessInfo.processInfo.environment) throws {
     let ci = environment["CI"]?.lowercased() ?? ""
     if arguments.contains("--require-targets") || !["", "false", "0", "no"].contains(ci) { runs = 5 }
+    if arguments.contains("--compare-launch") { runs = 6 }
     output = root.appendingPathComponent(".uphill")
     var it = arguments.makeIterator()
     while let flag = it.next() {
@@ -22,6 +25,12 @@ struct Options {
       }
       func path() throws -> URL { URL(fileURLWithPath: try value(), relativeTo: cwd).standardizedFileURL }
       switch flag {
+      case "--compare-launch": compareLaunch = try path()
+      case "--tolerance-ms":
+        guard let limit = Double(try value()), limit.isFinite, limit >= 0 else {
+          throw Failure("Use a nonnegative --tolerance-ms value.")
+        }
+        toleranceMS = limit
       case "--project": project = try path()
       case "--scheme": scheme = try value()
       case "--app": app = try path()
@@ -48,6 +57,22 @@ struct Options {
         runs = n
       default: throw Failure("Unknown option: \(flag). Try --help.")
       }
+    }
+    guard !(field != nil && result != nil) else { throw Failure("Import one data source at a time.") }
+    if field != nil || result != nil {
+      guard app == nil, project == nil, scheme == nil, device == nil, ready == nil, scroll == nil,
+            !quality, only.isEmpty, !arguments.contains("--runs") else {
+        throw Failure("Import a saved result or run simulator tests, not both.")
+      }
+    }
+    if compareLaunch != nil {
+      guard app != nil, runs >= 3, baseline == nil, budgets == nil, starterBudgets,
+            only.isEmpty, !gate, !quality, ready == nil, scroll == nil else {
+        throw Failure("Use --compare-launch Base.app --app Candidate.app with 3–30 pairs, optionally --tolerance-ms, --output and --device.")
+      }
+    } else if toleranceMS != nil { throw Failure("--tolerance-ms needs --compare-launch.") }
+    if !only.isEmpty && !only.contains("system") && (ready != nil || scroll != nil) {
+      throw Failure("--ready and --scroll require the system suite.")
     }
     guard !(app != nil && (project != nil || scheme != nil)) else { throw Failure("Choose --app or --project, not both.") }
     if deploymentTarget != nil && (app != nil || field != nil || result != nil) {
@@ -77,6 +102,8 @@ public enum Uphill {
       --only probe           Run an instrumented app with UphillProbe.Trace.ifEnabled()
       --quality              Also lint SwiftPM sources and run host tests with coverage
       --budgets PATH         JSON of "Group / Name" to upper bound in displayed units
+      --compare-launch APP   Compare --app against this simulator build, alternating order (6 pairs)
+      --tolerance-ms N       Per-pair launch tolerance (50 ms). Exit 2 slower, 3 inconclusive
       --baseline PATH        Compare with another report.json from this device and build mode
       --output DIRECTORY     Write report.json and report.html (default .uphill)
       --require-targets      Exit 2 for missed budgets, 1 for errors
@@ -94,14 +121,17 @@ public enum Uphill {
         do { try report.setBudgets(budgets) }
         catch { report.errors.append("Budgets: \(error)") }
       }
-      if options.starterBudgets && options.field == nil && options.result == nil &&
+      if options.compareLaunch == nil && options.starterBudgets && options.field == nil && options.result == nil &&
           (options.only.isEmpty || options.only.contains("system")) {
         report.applyStarterBudgets()
       }
-      let changes = try baseline.map { try report.compare($0) } ?? [:]
+      let changes = report.validate(baseline: baseline, requireTargets: options.gate,
+                                    requireSystem: options.starterBudgets && options.field == nil &&
+                                      options.result == nil && (options.only.isEmpty || options.only.contains("system")))
       try report.write(to: options.output, changes: changes)
       if !report.errors.isEmpty { exit(1) }
-      if options.gate && report.metrics.contains(where: \.missed) { exit(2) }
+      if let comparison = report.launchComparison { exit(comparison.verdict.exitCode) }
+      if options.gate && !report.misses.isEmpty { exit(2) }
     } catch {
       FileHandle.standardError.write(Data("uphill-swift: \(error)\n".utf8))
       exit(1)
@@ -114,6 +144,9 @@ public enum Uphill {
     let names = Set(["system"] + scenarios.map(\.name))
     guard options.only.isSubset(of: names) else { throw Failure("Choose a suite: \(names.sorted().joined(separator: ", ")).") }
     try fm.createDirectory(at: options.output, withIntermediateDirectories: true)
+    if let base = options.compareLaunch, let candidate = options.app {
+      return try compareLaunches(base, candidate, options, app: app)
+    }
     if let result = options.result {
       guard options.field == nil else { throw Failure("Analyze field and lab results separately.") }
       return try importTests(result)

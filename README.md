@@ -24,24 +24,21 @@
 
 ## Quick start
 
-From your iOS app’s directory, run:
+Use a Mac with Xcode 26 or later, an iPhone simulator, and a test account. **Use a dedicated simulator.** Installing an app can replace an existing build with the same bundle ID.
+
+From your iOS app’s directory:
 
 ```sh
 git clone https://github.com/deodad/uphill-swift.git "$HOME/uphill-swift"
-swift run --package-path "$HOME/uphill-swift" uphill-swift
+make -C "$HOME/uphill-swift" install
+export PATH="$HOME/.local/bin:$PATH"
+uphill-swift
 open .uphill/report.html
 ```
 
-You’ll need Xcode 26 or later and an iPhone simulator. Use a test account and a dedicated simulator. Installing the build can replace an app with the same bundle ID.
+The install step builds the release CLI and copies its XCTest resource bundle alongside it. Keep both together. Set `PREFIX` to change the install location. To run without installing, use `swift run --package-path "$HOME/uphill-swift" uphill-swift` instead.
 
-Uphill Swift builds your app in Release, installs it, and runs a temporary XCTest suite. No edits to your project, no extra runtime, and no server. Open the HTML report offline or read `.uphill/report.json` in CI.
-
-For repeat runs, build the CLI once and add it to your shell’s path:
-
-```sh
-swift build -c release --package-path "$HOME/uphill-swift"
-export PATH="$HOME/uphill-swift/.build/release:$PATH"
-```
+Uphill Swift builds your app in Release, installs it and runs a temporary XCTest suite. Open the offline HTML report or read `.uphill/report.json` in CI. The report contains raw samples, not just scores. Don’t commit `.uphill/`; logs can include local paths and app data.
 
 Uphill Swift uses the project or workspace in the current directory. If both have the same name, it prefers the workspace. It looks for a matching scheme, then a single scheme ending in “iOS”, then a sole remaining scheme. If the choice is ambiguous, it lists the alternatives instead of guessing.
 
@@ -79,6 +76,31 @@ For Swift packages, `--quality` also checks formatting and runs host tests with 
 
 ## Compare builds
 
+### Did this change slow down startup?
+
+Build two Release simulator apps with the same bundle ID. Pass the earlier build as the base and the new build as the candidate:
+
+```sh
+uphill-swift --compare-launch Before.app --app After.app --tolerance-ms 50
+open .uphill/report.html
+```
+
+This mode measures **simulator first frame only**. It alternates the order of the builds (AB, BA, AB, BA…) for six pairs by default. Each install gets one unmeasured warm-up, then one measured launch. Use `--runs` for 3–30 pairs. The app’s data persists between installs, so use deterministic fixtures and builds that can safely share state. The simulator keeps the last installed build.
+
+Each difference is candidate minus base. The report shows every pair and the median difference. With the default 50 ms tolerance:
+
+| Result | Rule | Exit |
+| --- | --- | ---: |
+| Within tolerance | All differences fall between −50 and +50 ms, inclusive | 0 |
+| Faster | Every pair is more than 50 ms faster | 0 |
+| Slower | Every pair is more than 50 ms slower | 2 |
+| Inconclusive | The pairs disagree | 3 |
+| Collection failed | A measurement is missing or the inputs are invalid | 1 |
+
+This is a conservative decision rule, not a significance test. Check your runner with two copies of the same app before choosing a tolerance. Treat exit 3 as a request for more evidence, not a pass. On runtimes without matching simulator events, the comparison fails rather than substituting an automation timer.
+
+### Compare full reports
+
 Save a baseline, change one thing, then measure again:
 
 ```sh
@@ -89,7 +111,7 @@ uphill-swift --baseline .uphill/base/report.json --output .uphill/head
 open .uphill/head/report.html
 ```
 
-**Change** is the new value minus the baseline, in the metric’s units. A negative time means the new build was faster. Only measurements with matching units, budgets and sample counts are compared.
+**Change** is the new value minus the baseline, in the metric’s units. A negative time means the new build was faster. Only measurements with matching names, units, budgets and sample counts are compared. The `changes` object records those deltas in JSON. Unmatched rows are listed. A comparison with no matches fails. This mode doesn’t alternate builds or infer a regression.
 
 ### Set a budget
 
@@ -116,7 +138,9 @@ uphill-swift --budgets budgets.json --require-targets
 
 Each group score averages only metrics with budgets. Hitting a positive budget scores 90, and taking twice the budget scores 50. The exact limits decide whether the build passes, not the rounded scores.
 
-With `--require-targets`, a missed budget exits with code 2. Collection errors and requested budget keys without samples exit with code 1. A missing optional startup measurement is a warning unless you explicitly budget it. Review reports and logs for local paths and app data before sharing.
+With `--require-targets`, a missed budget exits with code 2. Collection errors, missing requested metrics, a check with no targets and unmatched budgeted baseline rows exit with code 1. In the default system suite, a gate also requires all four starter measurements. Missing startup data is a warning on an ordinary report, not a passing startup check.
+
+The launch comparison is a separate mode. Don’t combine it with budgets, saved baselines, imported data or `--require-targets`.
 
 ## Custom interactions
 
@@ -150,7 +174,9 @@ The trace is disabled unless the runner enables it. Finishing writes the measure
 
 ## Development
 
-From this repository, run `swift test` and `swift build -c release`. To build your own Mac runner, depend on **UphillSwift** and pass an app with custom scenarios to `Uphill.run`.
+- `make check` runs the Swift tests, builds and installs into a scratch prefix, then verifies the CLI exit codes from outside the checkout.
+- `make smoke` also builds a tiny SwiftUI fixture, exercises XCTest on a simulator and checks that three pairs detect a one-second startup delay. Run on an idle Mac with a dedicated iPhone simulator booted. Reports are in `.build/smoke/`.
+- To build your own Mac runner, depend on **UphillSwift** and pass an app with custom scenarios to `Uphill.run`.
 
 ---
 

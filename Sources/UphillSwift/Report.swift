@@ -15,7 +15,10 @@ extension Report {
   }
 
   private var guidance: [String] {
-    var lines = notes.filter { $0.hasPrefix("First frame unavailable") }
+    var lines = notes.filter { $0.hasPrefix("First frame unavailable") || $0.hasPrefix("Not compared:") }
+    if let comparison = launchComparison {
+      lines.append("Launch: \(comparison.verdict.rawValue). \(comparison.deltasMS.count) pairs, ±\(number(comparison.toleranceMS)) ms per pair.")
+    }
     let mixed = metrics.filter(\.mixed).count
     if mixed > 0 {
       lines.append("\(mixed) mixed result\(mixed == 1 ? "" : "s"). Samples crossed the budget. Repeat on the same host before calling a regression.")
@@ -26,11 +29,17 @@ extension Report {
   func write(to output: URL, changes: [String: Double]) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
-    try encoder.encode(self).write(to: output.appendingPathComponent("report.json"), options: .atomic)
+    var saved = self
+    saved.changes = changes.isEmpty ? nil : changes
+    try encoder.encode(saved).write(to: output.appendingPathComponent("report.json"), options: .atomic)
     let url = output.appendingPathComponent("report.html")
     try html(changes).write(to: url, atomically: true, encoding: .utf8)
     print("\(app) · \(device)")
-    print("\(metrics.count) measurements · \(misses.count) over budget · \(errors.count) errors")
+    if let delta = metrics.first(where: { $0.key == "Startup / Paired difference" }), launchComparison != nil {
+      print("Median paired change: \(delta.value > 0 ? "+" : "")\(number(delta.value)) ms")
+    } else {
+      print("\(metrics.count) measurements · \(misses.count) over budget · \(errors.count) errors")
+    }
     for line in guidance { print(line) }
     for metric in metrics where metric.group == "Startup" && metric.target != nil {
       print("  \(metric.key): \(number(metric.value)) \(metric.unit) · \(metric.samples.count) samples · budget \(number(metric.target ?? 0))")
@@ -52,6 +61,8 @@ extension Report {
     let count = metrics.filter { $0.target != nil }.count
     let over = misses
     let comparison = !changes.isEmpty
+    let summary = launchComparison?.verdict.rawValue.capitalized ??
+      (count == 0 ? "No budgets set" : "\(over.count) of \(count) over budget")
     var gauges = "", sections = ""
     for (index, name) in names.enumerated() {
       let rows = groups[name] ?? []
@@ -97,7 +108,7 @@ extension Report {
       <header><b><svg xmlns="http://www.w3.org/2000/svg" width="66" height="48" viewBox="0 0 66 48" fill="none"><path d="M0 43 22 5h11L11 43Z" fill="#ff9b44"/><path d="M16 43 38 5h11L27 43Z" fill="#ff642d"/><path d="m32 43 19.5-33.7L66 34.5 61 43 51.5 27 42 43Z" fill="#ed3c20"/></svg> Uphill Swift</b><time>\(escaped(measuredAt.ISO8601Format().replacingOccurrences(of: "T", with: " ").replacingOccurrences(of: "Z", with: " UTC")))</time></header>
       <div class="identity"><div><h1>\(escaped(app))</h1>
       <p>\(escaped(device)) · \(escaped(build))</p></div>
-      <div class="totals">\(metrics.count) measurements<br><b>\(count == 0 ? "No budgets set" : "\(over.count) of \(count) over budget")</b></div></div>
+      <div class="totals">\(metrics.count) measurements<br><b>\(summary)</b></div></div>
       """
     if !errors.isEmpty {
       body += "<aside><strong>Partial results</strong>"
@@ -105,6 +116,26 @@ extension Report {
       body += "</aside>"
     }
     for line in guidance { body += "<p class='notice'>\(escaped(line))</p>" }
+    if let pairs = launchComparison {
+      let limit = pairs.toleranceMS
+      if let median = metrics.first(where: { $0.key == "Startup / Paired difference" })?.value {
+        let sign = median > 0 ? "+" : ""
+        body += "<section><h2>Median change: \(sign)\(number(median)) ms</h2>"
+      } else {
+        body += "<section><h2>Candidate minus base</h2>"
+      }
+      for (index, delta) in pairs.deltasMS.enumerated() {
+        let sign = delta > 0 ? "+" : ""
+        let direction = delta > limit ? "Slower" : delta < -limit ? "Faster" : "Within tolerance"
+        let tone = delta > limit ? "poor" : delta < -limit ? "good" : ""
+        let order = index.isMultiple(of: 2) ? "Base first" : "Candidate first"
+        body += """
+          <div class="pair \(tone)"><span>Pair \(index + 1) <small>\(order)</small></span>
+          <span>\(direction)</span><b>\(sign)\(number(delta)) ms</b></div>
+          """
+      }
+      body += "</section>"
+    }
     if !gauges.isEmpty {
       body += """
         <nav aria-label="Scores by group">\(gauges)</nav>
@@ -208,6 +239,10 @@ extension Report {
     th {font-weight:500;background:var(--soft);color:var(--dim)}
     th:first-child,td:first-child {text-align:left;white-space:normal;width:55%;min-width:128px}
     td.poor {color:var(--red);font-weight:600}
+    .pair {display:grid;grid-template-columns:1.4fr 1fr 1fr;gap:8px;align-items:center;padding:10px 0;border-top:1px solid var(--rule)}
+    .pair b,.pair span+span {text-align:right;color:var(--tone,var(--dim))}
+    .pair small {display:inline-block;margin-left:6px}
+    @media(max-width:640px) {.pair {font-size:13px}.pair small {display:block;margin-left:0}}
     td small {display:block;margin:4px 0 0 16px;font-size:12px}
     td small strong {color:var(--amber)}
     .notice {background:var(--soft);padding:12px 16px;border-radius:6px}

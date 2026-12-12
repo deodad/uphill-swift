@@ -52,13 +52,7 @@ public struct App {
   }
 
   func install(_ app: URL, simulator: Simulator, scratch: URL) throws -> (String, [Metric]) {
-    let plist = app.appendingPathComponent("Info.plist")
-    guard let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil) as? [String: Any],
-          let id = info["CFBundleIdentifier"] as? String, let executable = info["CFBundleExecutable"] as? String,
-          info["DTPlatformName"] as? String == "iphonesimulator" ||
-            (info["CFBundleSupportedPlatforms"] as? [String])?.contains("iPhoneSimulator") == true else {
-      throw Failure("Use an iPhone simulator .app, not an archive or device build.")
-    }
+    let (id, executable) = try simulatorProduct(app)
     let measurements = try sizes(app, executable: executable)
     var installURL = app
     if let benchmarkID {
@@ -75,6 +69,21 @@ public struct App {
     _ = try simctl(["install", simulator.udid, installURL.path])
     return (benchmarkID ?? id, measurements)
   }
+}
+
+func simulatorProduct(_ app: URL) throws -> (id: String, executable: String) {
+  let plist = app.appendingPathComponent("Info.plist")
+  guard let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil) as? [String: Any],
+        let id = info["CFBundleIdentifier"] as? String, let executable = info["CFBundleExecutable"] as? String,
+        info["DTPlatformName"] as? String == "iphonesimulator" ||
+          (info["CFBundleSupportedPlatforms"] as? [String])?.contains("iPhoneSimulator") == true else {
+    throw Failure("Use an iPhone simulator .app, not an archive or device build.")
+  }
+  guard !id.isEmpty, !executable.isEmpty, !executable.contains("/"),
+        fm.isExecutableFile(atPath: app.appendingPathComponent(executable).path) else {
+    throw Failure("Missing simulator app executable or bundle identifier.")
+  }
+  return (id, executable)
 }
 
 var architecture: String {
