@@ -5,7 +5,7 @@ private func escaped(_ text: String) -> String {
     .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
 }
 
-private func number(_ value: Double) -> String {
+func number(_ value: Double) -> String {
   value.formatted(.number.locale(Locale(identifier: "en_US")).precision(.fractionLength(0...(abs(value) < 0.01 ? 6 : 2))))
 }
 
@@ -26,15 +26,29 @@ extension Report {
     return lines
   }
 
-  func write(to output: URL, changes: [String: Double]) throws {
+  func write(to output: URL, changes: [String: Double], compact: Bool = false) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
     var saved = self
     saved.changes = changes.isEmpty ? nil : changes
+    saved.score = projectScore
+    saved.ranked = errors.isEmpty ? opportunities : nil
+    try saved.markdown().write(to: output.appendingPathComponent("report.md"), atomically: true, encoding: .utf8)
     try encoder.encode(saved).write(to: output.appendingPathComponent("report.json"), options: .atomic)
     let url = output.appendingPathComponent("report.html")
     try html(changes).write(to: url, atomically: true, encoding: .utf8)
+    if compact {
+      for line in saved.brief { print(line) }
+      for line in guidance where !line.hasPrefix("Launch:") { print(line) }
+      return
+    }
     print("\(app) · \(device)")
+    if let probeComparison {
+      print(probeComparison.headline)
+      print(probeComparison.detail)
+    }
+    if let projectScore { print("Project score: \(number(projectScore))/100") }
+    for change in acceptedChanges ?? [] { print("Since acceptance: \(change)") }
     if let delta = metrics.first(where: { $0.key == "Startup / Paired difference" }), launchComparison != nil {
       print("Median paired change: \(delta.value > 0 ? "+" : "")\(number(delta.value)) ms")
     } else {
@@ -42,10 +56,13 @@ extension Report {
     }
     for line in guidance { print(line) }
     for metric in metrics where metric.group == "Startup" && metric.target != nil {
-      print("  \(metric.key): \(number(metric.value)) \(metric.unit) · \(metric.samples.count) samples · budget \(number(metric.target ?? 0))")
+      print("  \(metric.key): \(number(metric.value)) \(metric.unit) · \(metric.samples.count) sample\(metric.samples.count == 1 ? "" : "s") · budget \(number(metric.target ?? 0))")
     }
-    for metric in misses.prefix(8) where metric.group != "Startup" {
-      print("  \(metric.key): \(number(metric.value)) \(metric.unit) (budget \(number(metric.target ?? 0)))")
+    if errors.isEmpty {
+      for item in opportunities.prefix(5) {
+        print("  +\(number(item.points)) pts · \(item.key): \(number(item.value)) → \(number(item.target)) \(item.unit)")
+        print("    \(item.advice)")
+      }
     }
     for metric in metrics where metric.mixed {
       print("  Mixed: \(metric.key) · \(number(metric.samples.min() ?? 0))–\(number(metric.samples.max() ?? 0)) \(metric.unit)")
@@ -61,7 +78,8 @@ extension Report {
     let count = metrics.filter { $0.target != nil }.count
     let over = misses
     let comparison = !changes.isEmpty
-    let summary = launchComparison?.verdict.rawValue.capitalized ??
+    let incomplete = count == 0 ? "Incomplete · No budgets set" : "Incomplete"
+    let summary = !errors.isEmpty ? incomplete : probeComparison?.verdict.rawValue.capitalized ?? launchComparison?.verdict.rawValue.capitalized ??
       (count == 0 ? "No budgets set" : "\(over.count) of \(count) over budget")
     var gauges = "", sections = ""
     for (index, name) in names.enumerated() {
@@ -116,6 +134,39 @@ extension Report {
       body += "</aside>"
     }
     for line in guidance { body += "<p class='notice'>\(escaped(line))</p>" }
+    if let changes = acceptedChanges {
+      body += "<section><h2>Since acceptance</h2>"
+      if changes.isEmpty { body += "<p>Exact measurements match.</p>" }
+      for line in changes { body += "<p>\(escaped(line))</p>" }
+      body += "</section>"
+    }
+    if let pairs = probeComparison {
+      let tone = pairs.verdict == .faster ? "good" : pairs.verdict == .slower ? "poor" : "fair"
+      let maxChange = max(pairs.deltas.map(abs).max() ?? 0, 0.000001)
+      body += """
+        <section class="comparison \(tone)">
+        <small>\(escaped(pairs.key))</small>
+        <h2>\(number(Metric("", "", pairs.base, "ms").median)) → \(number(Metric("", "", pairs.candidate, "ms").median)) ms</h2>
+        <p>\(escaped(pairs.detail))</p>
+        """
+      if !pairs.checks.isEmpty { body += "<p>Matched in every pair: \(escaped(pairs.checks.joined(separator: ", ")))</p>" }
+      let expanded = pairs.base.count <= 8 ? " open" : ""
+      body += "<details\(expanded)><summary>\(pairs.base.count) pairs · candidate minus base</summary>"
+      for (i, delta) in pairs.deltas.enumerated() {
+        let color = abs(delta) <= pairs.toleranceMS ? "dim" : delta < 0 ? "good" : "poor"
+        let width = abs(delta) / maxChange * 50
+        let left = delta < 0 ? 50 - width : 50
+        body += """
+          <div class="trial \(color)">
+            <small>\(i+1) · \(i.isMultiple(of: 2) ? "AB" : "BA")</small>
+            <span>\(number(pairs.base[i])) → \(number(pairs.candidate[i]))</span>
+            <span class="axis" aria-hidden="true"><i style="left:\(left)%;width:\(width)%"></i></span>
+            <b>\(delta > 0 ? "+" : "")\(number(delta)) ms</b>
+          </div>
+          """
+      }
+      body += "</details><p>A = base, B = candidate. Order alternates. Each row shows base → candidate in milliseconds.</p></section>"
+    }
     if let pairs = launchComparison {
       let limit = pairs.toleranceMS
       if let median = metrics.first(where: { $0.key == "Startup / Paired difference" })?.value {
@@ -136,25 +187,31 @@ extension Report {
       }
       body += "</section>"
     }
+    if let projectScore {
+      let title = probeComparison == nil ? "Project score" : "Candidate score"
+      body += "<p class='project'>\(title) <b>\(number(projectScore))</b> / 100</p>"
+    }
     if !gauges.isEmpty {
       body += """
         <nav aria-label="Scores by group">\(gauges)</nav>
         <div class="scale"><span class="poor">0–49</span><span class="fair">50–89</span><span class="good">90–100</span></div>
         """
     }
-    if !over.isEmpty {
-      body += "<section><h2>Over budget</h2>"
-      for m in over.prefix(5) {
+    if !over.isEmpty && errors.isEmpty {
+      let ranked = opportunities
+      body += "<section><h2>What to improve next</h2>"
+      for item in ranked.prefix(5) {
+        guard let m = metrics.first(where: { $0.key == item.key }) else { continue }
         guard let target = m.target, let index = names.firstIndex(of: m.group) else { continue }
-        let percent = min(100, max(0, 100 - (m.score ?? 0)))
+        let percent = min(100, item.points / max(ranked.first?.points ?? 1, 0.000001) * 100)
         body += """
           <a class="opportunity" href="#group-\(index)">
-            <span class="bar" aria-hidden="true"><i style="width:\(percent)%"></i></span>
+            <span class="points">+\(number(item.points)) pts<span class="bar" aria-hidden="true"><i style="width:\(percent)%"></i></span></span>
             <span class="label"><b>\(escaped(m.name))</b><small>\(escaped(m.group))</small></span>
             <span class="reading">\(number(m.value)) \(escaped(m.unit)) <span aria-label="target">→</span> \(number(target)) \(escaped(m.unit))</span>
           </a>
           """
-        if !m.advice.isEmpty { body += "<p class='advice'>\(escaped(m.advice))</p>" }
+        body += "<p class='advice'>\(item.mixed ? "Mixed samples. " : "")\(escaped(item.advice))</p>"
       }
       if over.count > 5 { body += "<p>See \(over.count - 5) more in the measurements below.</p>" }
       body += "</section>"
@@ -165,7 +222,7 @@ extension Report {
       <p>Expand a metric to see its samples. Values are medians, except failure counts show the worst run.</p>
       """
     if !gauges.isEmpty {
-      body += "<p>Each score averages the metrics with budgets in that group. Meeting a positive budget scores 90. Twice the budget scores 50. A zero budget scores 100 or 0. Longer bars indicate lower scores.</p>"
+      body += "<p>Each score averages the metrics with budgets in that group. Meeting a positive budget scores 90. Twice the budget scores 50. A zero budget scores 100 or 0. The project score averages scored groups. Points estimate the gain from reaching one budget with everything else unchanged.</p>"
     }
     if comparison { body += "<p>Change is the current value minus the matching baseline, in the same units.</p>" }
     for note in notes where !guidance.contains(note) { body += "<p>\(escaped(note))</p>" }
@@ -227,7 +284,22 @@ extension Report {
     .scale span:before {content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--tone);margin-right:6px}
     section,footer {margin-top:36px;scroll-margin-top:24px}
     .opportunity {display:grid;grid-template-columns:16% 1fr auto;align-items:center;gap:20px;padding:16px 0;border-top:1px solid var(--rule)}
-    .bar,.bar i {display:block;height:7px;border-radius:4px;background:var(--rule)}
+    .comparison {padding:20px;background:var(--soft);border-radius:12px}
+    .comparison h2 {font-size:28px;letter-spacing:-.04em;margin:4px 0;color:var(--tone)}
+    .comparison details {margin-top:16px}
+    .comparison summary {font-weight:550;padding-bottom:10px}
+    .trial {display:grid;grid-template-columns:66px 160px 1fr 112px;align-items:center;gap:12px;border-top:1px solid var(--rule);padding:7px 0;font-size:14px}
+    .trial b {text-align:right;color:var(--tone)}
+    .trial.dim {--tone:var(--dim)}
+    .axis {position:relative;height:8px}
+    .axis:before {content:"";position:absolute;left:50%;height:14px;top:-3px;width:1px;background:var(--dim)}
+    .axis i {position:absolute;height:100%;border-radius:3px;background:var(--tone)}
+    .project {text-align:center;color:var(--ink);margin-top:28px}
+    .project b {font-size:20px;margin-left:6px}
+    .project + nav {margin-top:16px}
+    .points {font-weight:600;font-size:13px;color:var(--amber)}
+    .points .bar {margin-top:6px;display:block}
+    .bar,.bar i {display:block;display:block;height:7px;border-radius:4px;background:var(--rule)}
     .bar i {background:linear-gradient(90deg,#ff993d,#ff502b)}
     .label b {font-weight:600;margin-right:12px}
     .reading {font-weight:550;text-align:right}
@@ -261,7 +333,14 @@ extension Report {
       nav {margin:28px auto 20px;gap:22px 0}
       .gauge {flex-basis:33%;min-width:110px;font-size:12px}
       .ring {width:74px;height:74px;font-size:25px}
+      .comparison {padding:12px}
+      .comparison h2 {font-size:23px}
+      .trial {grid-template-columns:52px 1fr auto;gap:4px;font-size:12px}
+      .axis {display:none}
+      .trial small {font-size:11px}
       .opportunity {grid-template-columns:1fr auto;gap:6px 12px;font-size:14px}
+      .points {grid-column:1/-1}
+      .points .bar {display:none}
       .bar {display:none}
       .label small {display:block}
       .reading span {padding:0 1px}

@@ -65,7 +65,7 @@ extension Uphill {
     defer { withExtendedLifetime(lock) {} }
     let xcode = try execute("xcodebuild", ["-version"]).split(separator: "\n").joined(separator: " ")
     var report = Report(app: identity.id, device: label, build: "Paired launches · " + architecture + " · " + xcode)
-    print("Comparing \(options.runs) launch pairs on \(label)…")
+    if !options.compact { print("Comparing \(options.runs) launch pairs on \(label)…") }
     do {
       try report.pairedLaunches(count: options.runs, toleranceMS: options.toleranceMS ?? 50) { isBase in
         let url = isBase ? base : candidate
@@ -74,7 +74,7 @@ extension Uphill {
         guard samples.count == 1, let sample = samples.first else {
           throw Failure("No matching simulator first-frame event for \(isBase ? "base" : "candidate"). No verdict.")
         }
-        print("  \(isBase ? "Base" : "Candidate"): \(sample.formatted()) ms")
+        if !options.compact { print("  \(isBase ? "Base" : "Candidate"): \(sample.formatted()) ms") }
         return sample
       }
     } catch { report.errors.append("Launch comparison: \(error)") }

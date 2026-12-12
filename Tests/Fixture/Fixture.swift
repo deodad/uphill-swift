@@ -1,4 +1,5 @@
 import SwiftUI
+import UphillProbe
 import Darwin
 
 @main struct Fixture: App {
@@ -9,8 +10,33 @@ import Darwin
   }
 
   var body: some Scene {
-    WindowGroup {
+    WindowGroup { TrailView() }
+  }
+}
+
+struct TrailView: View {
+  @State private var trails: [String] = []
+  @State private var started = false
+
+  var body: some View {
+    VStack {
       Text("Trail conditions").font(.title).accessibilityIdentifier("trail")
+      List(trails, id: \.self) { Text($0) }.accessibilityIdentifier("feed")
+    }.task {
+      guard !started, let trace = Trace.ifEnabled() else { return }
+      started = true
+      try? await Task.sleep(for: .milliseconds(250))
+      trace.begin("Load trails")
+      #if SLOW
+      try? await Task.sleep(for: .milliseconds(350))
+      #else
+      try? await Task.sleep(for: .milliseconds(80))
+      #endif
+      trails = (1...40).map { "Trail \($0)" }
+      trace.end("Load trails", budgetMS: 150)
+      trace.record(Metric("Quality", "Trail count", Double(trails.count), "count"))
+      trace.record(Metric("Quality", "Missing trails", trails.count == 40 ? 0 : 1, "failures", target: 0))
+      try? trace.finishBenchmarkAndExit()
     }
   }
 }

@@ -46,7 +46,7 @@ public struct App {
        let minimum = BuildTarget.minimum(in: sdk) {
       try BuildTarget.checkDeployment(target, minimum: minimum)
     }
-    print("Building \(name) for Simulator…")
+    if !options.compact { print("Building \(name) for Simulator…") }
     _ = try execute("xcodebuild", args + ["-quiet", "build"], timeout: 1800, log: output.appendingPathComponent("build.log"))
     return URL(fileURLWithPath: dir).appendingPathComponent(file)
   }

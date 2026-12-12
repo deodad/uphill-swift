@@ -49,6 +49,10 @@ struct Report: Codable {
   let measuredAt: Date
   var metrics: [Metric] = []
   var launchComparison: LaunchComparison?
+  var probeComparison: ProbeComparison?
+  var acceptedChanges: [String]?
+  var score: Double?
+  var ranked: [Opportunity]?
   var changes: [String: Double]?
   var notes: [String] = []
   var errors: [String] = []

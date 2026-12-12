@@ -27,7 +27,7 @@ extension Report {
     let raw = try testMetrics(result)
     let id = app
     try addMeasurements(raw, expected: options.runs, scroll: options.scroll != nil) {
-      print("Checking first presentation with direct simulator launches…")
+      if !options.compact { print("Checking first presentation with direct simulator launches…") }
       return try simulatorFrames(simulator, bundle: id, environment: config.environment, runs: options.runs)
     }
     let marker = "UPHILL_AUDIT "
