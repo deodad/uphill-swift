@@ -14,16 +14,41 @@ extension Report {
     metrics.filter(\.missed).sorted { ($0.score ?? 100) < ($1.score ?? 100) }
   }
 
+  private var guidance: [String] {
+    var lines = notes.filter { $0.hasPrefix("First frame unavailable") || $0.hasPrefix("Not compared:") }
+    if let comparison = launchComparison {
+      lines.append("Launch: \(comparison.verdict.rawValue). \(comparison.deltasMS.count) pairs, ±\(number(comparison.toleranceMS)) ms per pair.")
+    }
+    let mixed = metrics.filter(\.mixed).count
+    if mixed > 0 {
+      lines.append("\(mixed) mixed result\(mixed == 1 ? "" : "s"). Samples crossed the budget. Repeat on the same host before calling a regression.")
+    }
+    return lines
+  }
+
   func write(to output: URL, changes: [String: Double]) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
-    try encoder.encode(self).write(to: output.appendingPathComponent("report.json"), options: .atomic)
+    var saved = self
+    saved.changes = changes.isEmpty ? nil : changes
+    try encoder.encode(saved).write(to: output.appendingPathComponent("report.json"), options: .atomic)
     let url = output.appendingPathComponent("report.html")
     try html(changes).write(to: url, atomically: true, encoding: .utf8)
     print("\(app) · \(device)")
-    print("\(metrics.count) measurements · \(misses.count) over budget · \(errors.count) errors")
-    for metric in misses.prefix(8) {
+    if let delta = metrics.first(where: { $0.key == "Startup / Paired difference" }), launchComparison != nil {
+      print("Median paired change: \(delta.value > 0 ? "+" : "")\(number(delta.value)) ms")
+    } else {
+      print("\(metrics.count) measurements · \(misses.count) over budget · \(errors.count) errors")
+    }
+    for line in guidance { print(line) }
+    for metric in metrics where metric.group == "Startup" && metric.target != nil {
+      print("  \(metric.key): \(number(metric.value)) \(metric.unit) · \(metric.samples.count) samples · budget \(number(metric.target ?? 0))")
+    }
+    for metric in misses.prefix(8) where metric.group != "Startup" {
       print("  \(metric.key): \(number(metric.value)) \(metric.unit) (budget \(number(metric.target ?? 0)))")
+    }
+    for metric in metrics where metric.mixed {
+      print("  Mixed: \(metric.key) · \(number(metric.samples.min() ?? 0))–\(number(metric.samples.max() ?? 0)) \(metric.unit)")
     }
     for message in errors { print("Failed: \(message)") }
     print("Report: \(url.path)")
@@ -36,6 +61,8 @@ extension Report {
     let count = metrics.filter { $0.target != nil }.count
     let over = misses
     let comparison = !changes.isEmpty
+    let summary = launchComparison?.verdict.rawValue.capitalized ??
+      (count == 0 ? "No budgets set" : "\(over.count) of \(count) over budget")
     var gauges = "", sections = ""
     for (index, name) in names.enumerated() {
       let rows = groups[name] ?? []
@@ -60,11 +87,16 @@ extension Report {
         """
       for m in rows.sorted(by: { $0.missed != $1.missed ? $0.missed : $0.name < $1.name }) {
         let delta = changes[m.key].map { ($0 > 0 ? "+" : "") + number($0) } ?? "—"
+        let spread: String
+        if m.samples.count > 1, let low = m.samples.min(), let high = m.samples.max() {
+          let flag = m.mixed ? "<strong>Mixed</strong> · " : ""
+          spread = "<small>\(flag)\(m.samples.count) samples · \(number(low))–\(number(high)) \(escaped(m.unit))</small>"
+        } else { spread = "" }
         let samples = m.samples.map(number).joined(separator: ", ")
         let budget = m.target.map(number) ?? "—"
         let advice = m.advice.isEmpty ? "" : "<p>\(escaped(m.advice))</p>"
         sections += """
-          <tr><td><details><summary>\(escaped(m.name))</summary><p>Samples (\(escaped(m.unit))): \(samples)</p>\(advice)</details></td>
+          <tr><td><details><summary>\(escaped(m.name))</summary><p>Samples (\(escaped(m.unit))): \(samples)</p>\(advice)</details>\(spread)</td>
           <td class="\(m.missed ? "poor" : "")">\(m.missed ? "↑ " : "")\(number(m.value)) \(escaped(m.unit))</td>
           <td>\(budget)</td>\(comparison ? "<td>\(delta)</td>" : "")</tr>
           """
@@ -76,12 +108,33 @@ extension Report {
       <header><b><svg xmlns="http://www.w3.org/2000/svg" width="66" height="48" viewBox="0 0 66 48" fill="none"><path d="M0 43 22 5h11L11 43Z" fill="#ff9b44"/><path d="M16 43 38 5h11L27 43Z" fill="#ff642d"/><path d="m32 43 19.5-33.7L66 34.5 61 43 51.5 27 42 43Z" fill="#ed3c20"/></svg> Uphill Swift</b><time>\(escaped(measuredAt.ISO8601Format().replacingOccurrences(of: "T", with: " ").replacingOccurrences(of: "Z", with: " UTC")))</time></header>
       <div class="identity"><div><h1>\(escaped(app))</h1>
       <p>\(escaped(device)) · \(escaped(build))</p></div>
-      <div class="totals">\(metrics.count) measurements<br><b>\(count == 0 ? "No budgets set" : "\(over.count) of \(count) over budget")</b></div></div>
+      <div class="totals">\(metrics.count) measurements<br><b>\(summary)</b></div></div>
       """
     if !errors.isEmpty {
       body += "<aside><strong>Partial results</strong>"
       for error in errors { body += "<p>\(escaped(error))</p>" }
       body += "</aside>"
+    }
+    for line in guidance { body += "<p class='notice'>\(escaped(line))</p>" }
+    if let pairs = launchComparison {
+      let limit = pairs.toleranceMS
+      if let median = metrics.first(where: { $0.key == "Startup / Paired difference" })?.value {
+        let sign = median > 0 ? "+" : ""
+        body += "<section><h2>Median change: \(sign)\(number(median)) ms</h2>"
+      } else {
+        body += "<section><h2>Candidate minus base</h2>"
+      }
+      for (index, delta) in pairs.deltasMS.enumerated() {
+        let sign = delta > 0 ? "+" : ""
+        let direction = delta > limit ? "Slower" : delta < -limit ? "Faster" : "Within tolerance"
+        let tone = delta > limit ? "poor" : delta < -limit ? "good" : ""
+        let order = index.isMultiple(of: 2) ? "Base first" : "Candidate first"
+        body += """
+          <div class="pair \(tone)"><span>Pair \(index + 1) <small>\(order)</small></span>
+          <span>\(direction)</span><b>\(sign)\(number(delta)) ms</b></div>
+          """
+      }
+      body += "</section>"
     }
     if !gauges.isEmpty {
       body += """
@@ -115,7 +168,7 @@ extension Report {
       body += "<p>Each score averages the metrics with budgets in that group. Meeting a positive budget scores 90. Twice the budget scores 50. A zero budget scores 100 or 0. Longer bars indicate lower scores.</p>"
     }
     if comparison { body += "<p>Change is the current value minus the matching baseline, in the same units.</p>" }
-    for note in notes { body += "<p>\(escaped(note))</p>" }
+    for note in notes where !guidance.contains(note) { body += "<p>\(escaped(note))</p>" }
     body += "</footer>"
     return """
     <!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -158,7 +211,7 @@ extension Report {
     aside {padding:16px;border-left:3px solid var(--red);background:var(--soft)}
     nav,.scale {display:flex;justify-content:center;flex-wrap:wrap}
     nav {gap:28px 6px;margin:40px auto 24px}
-    .gauge {display:grid;justify-items:center;gap:10px;min-width:118px;flex:0 1 168px;font-weight:550;font-size:14px}
+    .gauge {display:grid;justify-items:center;gap:10px;min-width:112px;max-width:168px;flex:1 1 116px;font-weight:550;font-size:14px}
     .ring {
       position:relative;display:grid;place-items:center;width:96px;height:96px;
       color:var(--tone);font-size:33px;font-weight:600;letter-spacing:-.05em;
@@ -186,6 +239,13 @@ extension Report {
     th {font-weight:500;background:var(--soft);color:var(--dim)}
     th:first-child,td:first-child {text-align:left;white-space:normal;width:55%;min-width:128px}
     td.poor {color:var(--red);font-weight:600}
+    .pair {display:grid;grid-template-columns:1.4fr 1fr 1fr;gap:8px;align-items:center;padding:10px 0;border-top:1px solid var(--rule)}
+    .pair b,.pair span+span {text-align:right;color:var(--tone,var(--dim))}
+    .pair small {display:inline-block;margin-left:6px}
+    @media(max-width:640px) {.pair {font-size:13px}.pair small {display:block;margin-left:0}}
+    td small {display:block;margin:4px 0 0 16px;font-size:12px}
+    td small strong {color:var(--amber)}
+    .notice {background:var(--soft);padding:12px 16px;border-radius:6px}
     summary {cursor:pointer}
     details p {margin:6px 0 2px 16px}
     footer {border-top:1px solid var(--rule);padding-top:24px}
