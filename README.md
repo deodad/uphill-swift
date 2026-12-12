@@ -36,6 +36,8 @@ open .build/smoke/demo/report.html
 
 The [SwiftUI example](Tests/Fixture/Fixture.swift) loads 40 trails. One build waits 350 ms, the other 80 ms. The command alternates the builds for six pairs, checks that both produced 40 trails and shows each difference. The delay is deliberate. This tests the measurement, not how fast your app should be.
 
+For a working app without an artificial delay, try [Ramble](Examples/Ramble), a SwiftUI feed with local posts, search, replies and artwork.
+
 ## Quick start
 
 Use a Mac with Xcode 26 or later, an iPhone simulator and a test account. **Use a dedicated simulator.** Installing an app can replace an existing build with the same bundle ID.
