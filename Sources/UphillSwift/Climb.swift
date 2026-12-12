@@ -34,7 +34,7 @@ extension Report {
   var brief: [String] {
     if !errors.isEmpty { return ["Collection incomplete. No verdict."] + errors.map { "Failed: " + $0 } }
     if let probeComparison {
-      var lines = [probeComparison.headline, probeComparison.detail]
+      var lines = [probeComparison.headline, probeComparison.detail, probeComparison.byOrder]
       if !probeComparison.checks.isEmpty { lines.append("Matched: " + probeComparison.checks.joined(separator: ", ")) }
       for item in opportunities.prefix(3) {
         lines.append("Still over budget: \(item.key) · \(number(item.value)) \(item.unit) vs \(number(item.target)). \(item.advice)")

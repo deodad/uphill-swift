@@ -146,8 +146,10 @@ public enum Uphill {
       uphill-swift [--project App.xcodeproj --scheme App | --app path/to/App.app]
       Run from an app directory on a Mac with Xcode 26+ and an iPhone simulator.
       Builds Release and installs on a simulator. Use a test simulator and account.
-      start Base.app --metric KEY --match KEY --tolerance-ms N [--runs N] [--device NAME] [--holdout CASE]
-                             Freeze a benchmark and snapshot its simulator app
+      start Base.app --action KEY --match KEY --tolerance-ms N [--runs N] [--device NAME] [--holdout CASE]
+      --metric KEY           Also require an inner metric to improve, or use alone as the action
+      --calibrate-ms N       Instead of --runs, size the study on reference noise for an expected N ms win
+      --include-first        Count first launches instead of recording an excluded warm-up pair
       trial Candidate.app    Explore a change against the frozen reference
       confirm N              Re-test one faster trial on fresh samples and close the study
       history                List trials and the final decision

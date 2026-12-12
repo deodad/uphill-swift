@@ -1,5 +1,5 @@
 PREFIX ?= $(HOME)/.local
-.PHONY: build install check smoke demo study
+.PHONY: build install check smoke demo study guardrails
 
 build:
 	swift build -c release --product uphill-swift
@@ -26,3 +26,6 @@ demo: build
 
 study: build
 	bash Tests/study.sh "$(CURDIR)/.build/release/uphill-swift"
+
+guardrails: build
+	bash Tests/guardrails.sh "$(CURDIR)/.build/release/uphill-swift"

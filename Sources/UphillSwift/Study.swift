@@ -4,19 +4,28 @@ import Foundation
 struct StudyPlan: Codable {
   let app, baseSHA256, simulator, device, build, metric: String
   let match: [String]
-  let runs: Int
+  var runs: Int
   let toleranceMS: Double
   let holdout: String?
+  var action: String?
+  var warmup: Bool?
+  var calibration: Calibration?
 
   func evaluate(_ recording: ProbeRecording, confirming: Bool) throws -> Report {
     guard recording.app == app, recording.device == device, recording.build == build,
           recording.pairs.count == runs else { throw Failure("The measurements don't match the study plan.") }
-    if confirming, let holdout {
-      for pair in recording.pairs {
-        for rows in [pair.base, pair.candidate] {
-          guard rows.contains(where: { $0.key == "Quality / Case: \(holdout)" && $0.samples == [1] && $0.unit == "count" }) else {
-            throw Failure("The benchmark didn't acknowledge the holdout. Call trace.recordCase(\"\(holdout)\") after running it.")
+    let expected = confirming ? holdout : nil
+    guard (warmup ?? false) == (recording.warmup != nil) else { throw Failure("Unexpected or missing warm-up.") }
+    for pair in recording.allPairs {
+      for rows in [pair.base, pair.candidate] {
+        let markers = rows.filter { $0.key.hasPrefix("Quality / Case: ") }
+        if let expected {
+          guard markers.count == 1, markers[0].key == "Quality / Case: \(expected)",
+                markers[0].samples == [1], markers[0].unit == "count" else {
+            throw Failure("The benchmark didn't acknowledge exactly one holdout. Call trace.recordCase(\"\(expected)\") after running it.")
           }
+        } else if !markers.isEmpty {
+          throw Failure("Unexpected holdout marker during a standard measurement.")
         }
       }
     }
@@ -36,11 +45,13 @@ struct Study {
     let decision: String
     let comparison: ProbeComparison?
     let error: String?
+    var gates: StudyGates?
 
     var summary: String {
       if let error { return "invalid — \(error)" }
       guard let comparison else { return "incomplete" }
-      return "\(decision) · \(comparison.headline) · median paired change \(number(comparison.medianDelta)) ms"
+      let reason = gates?.reasons.joined(separator: " · ") ?? ""
+      return "\(decision)\(reason.isEmpty ? "" : ": " + reason) · \(comparison.headline) · median paired change \(number(comparison.medianDelta)) ms"
     }
   }
 
@@ -87,7 +98,7 @@ struct Study {
     return try Self.fingerprint(destination)
   }
 
-  func start(_ source: URL, plan: (String) -> StudyPlan) throws {
+  func start(_ source: URL, plan: (String) throws -> StudyPlan) throws {
     try fm.createDirectory(at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
     guard mkdir(root.path, 0o700) == 0 else {
       throw Failure("Can't create \(root.path). Use a new --study directory, never overwrite an existing study.")
@@ -133,6 +144,8 @@ struct Study {
     let (plan, digest) = try load()
     var lines = ["\(plan.app) · \(plan.metric) · \(plan.runs) pairs · ±\(number(plan.toleranceMS)) ms · \(plan.device)",
                  "Match: \(plan.match.joined(separator: ", ")) · Holdout: \(plan.holdout ?? "fresh samples only")"]
+    lines.append("Action: \(plan.action ?? plan.metric) · \(plan.warmup == true ? "one excluded warm-up pair" : "all starts measured")")
+    if let calibration = plan.calibration { lines.append(calibration.summary) }
     let ids = try trials()
     let closed = fm.fileExists(atPath: confirmation.path)
     for dir in ids.map(trial) + (closed ? [confirmation] : []) {
@@ -191,7 +204,13 @@ struct Study {
     try readableJSON(item).write(to: dir.appendingPathComponent("entry.json"), options: .atomic)
     let phase = confirming ? "Confirmation of trial \(id)" : "Trial \(id)"
     print("\(phase) · \(dir.path)")
-    let file = dir.appendingPathComponent("result.json")
+    func save(_ result: Result) throws {
+      try readableJSON(result).write(to: dir.appendingPathComponent("result.json"), options: .atomic)
+      if !confirming {
+        let feedback = TrialFeedback(entry: item, result: result)
+        try readableJSON(feedback).write(to: dir.appendingPathComponent("feedback.json"), options: .atomic)
+      }
+    }
     do {
       let recording = try measure(plan, base, build, confirming ? plan.holdout : nil)
       try readableJSON(recording).write(to: dir.appendingPathComponent("pairs.json"), options: .atomic)
@@ -199,17 +218,29 @@ struct Study {
             try Self.fingerprint(build) == fingerprint else { throw Failure("The plan or a build changed during measurement.") }
       var report = try plan.evaluate(recording, confirming: confirming)
       guard let comparison = report.probeComparison else { throw Failure("Missing comparison.") }
-      let won = comparison.verdict == .faster
+      let gates = try StudyGates(plan: plan, recording: recording)
+      let won = comparison.verdict == .faster && gates.reasons.isEmpty
+      report.notes.removeAll { $0.hasPrefix("Only the selected interaction") }
+      report.notes += gates.reasons
+      if let action = gates.action { report.notes += [action.headline, action.byOrder] }
+      if let first = recording.warmup {
+        guard let a = first.base.first(where: { $0.key == plan.metric }),
+              let b = first.candidate.first(where: { $0.key == plan.metric }) else { throw Failure("Missing warm-up measurements.") }
+        let message = "First pair (excluded): \(number(a.value)) → \(number(b.value)) ms. Measured pairs use fresh processes after warming both builds."
+        report.notes.append(message)
+        print(message)
+      }
       let decision = confirming ? (won ? "accepted" : "not accepted") : (won ? "provisional" : "not selected")
       report.notes.insert("\(phase): \(decision). See result.json for the study decision.", at: 0)
       try report.write(to: dir, changes: report.changes ?? [:], compact: true)
-      try readableJSON(Result(decision: decision, comparison: comparison, error: nil)).write(to: file, options: .atomic)
+      if let action = gates.action { print("Action: \(action.headline)\n\(action.byOrder)") }
+      for reason in gates.reasons { print("Blocked: \(reason)") }
+      try save(Result(decision: decision, comparison: comparison, error: nil, gates: gates))
       print("\(phase): \(decision).")
       if !confirming && !won { try? fm.removeItem(at: build) }
-      return won ? 0 : (comparison.verdict == .slower ? 2 : 3)
+      return won ? 0 : (comparison.verdict == .slower || gates.regressed ? 2 : 3)
     } catch {
-      try readableJSON(Result(decision: "invalid", comparison: nil, error: String(describing: error)))
-        .write(to: file, options: .atomic)
+      try save(Result(decision: "invalid", comparison: nil, error: String(describing: error)))
       if !confirming { try? fm.removeItem(at: build) }
       throw error
     }

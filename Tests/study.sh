@@ -3,7 +3,7 @@ cli=$1
 bash Tests/fixture.sh SLOW CONTROL
 cd .build/smoke
 study=$(mktemp -d "$PWD/example.XXXXXXXX")/study
-"$cli" start SLOW.app --metric 'Responsiveness / Load trails' --match 'Quality / Trail IDs' \
+"$cli" start SLOW.app --action 'Responsiveness / Open list' --metric 'Responsiveness / Load trails' --match 'Quality / Trail IDs' \
   --runs 6 --tolerance-ms 50 --holdout reorder --study "$study"
 "$cli" trial CONTROL.app --study "$study"
 "$cli" confirm 1 --study "$study"
