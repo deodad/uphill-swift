@@ -146,6 +146,12 @@ public enum Uphill {
       uphill-swift [--project App.xcodeproj --scheme App | --app path/to/App.app]
       Run from an app directory on a Mac with Xcode 26+ and an iPhone simulator.
       Builds Release and installs on a simulator. Use a test simulator and account.
+      start Base.app --metric KEY --match KEY --tolerance-ms N [--runs N] [--device NAME] [--holdout CASE]
+                             Freeze a benchmark and snapshot its simulator app
+      trial Candidate.app    Explore a change against the frozen reference
+      confirm N              Re-test one faster trial on fresh samples and close the study
+      history                List trials and the final decision
+      --study DIRECTORY      Study for the four commands above (default .uphill/study)
       init                   Create uphill.json in the app directory without overwriting it
       check                  Smoke test one sample without accepting results or enforcing budgets
       --compact              Print the score and top opportunities or the comparison verdict
@@ -176,6 +182,9 @@ public enum Uphill {
       return
     }
     do {
+      if let first = args.first, StudyCommand.commands.contains(first) {
+        exit(try StudyCommand(args, root: app.root).executeCommand())
+      }
       if args == ["init"] { try ProjectSettings.create(in: app.root); return }
       let options = try Options(args, root: app.root)
       let file = app.root.appendingPathComponent("uphill.baseline.json")

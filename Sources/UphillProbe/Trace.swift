@@ -53,6 +53,10 @@ import UIKit
     metrics.append(Metric("Responsiveness", name, (ProcessInfo.processInfo.systemUptime - began) * 1000, "ms", target: budgetMS))
   }
 
+  public func recordCase(_ name: String) {
+    record(Metric("Quality", "Case: \(name)", 1, "count"))
+  }
+
   public func record(_ metric: Metric) { metrics.append(metric) }
 
   public func record(_ task: URLSessionTaskMetrics) {
