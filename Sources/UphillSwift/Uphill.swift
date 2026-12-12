@@ -2,14 +2,17 @@ import Foundation
 
 struct Options {
   var project, app, baseline, field, result, budgets: URL?
-  var scheme, device, ready, scroll: String?
+  var scheme, device, ready, scroll, deploymentTarget: String?
+  var starterBudgets = true
   var runs = 3
   var output: URL
   var only = Set<String>()
   var gate = false
   var quality = false
 
-  init(_ arguments: [String], root: URL) throws {
+  init(_ arguments: [String], root: URL, environment: [String: String] = ProcessInfo.processInfo.environment) throws {
+    let ci = environment["CI"]?.lowercased() ?? ""
+    if arguments.contains("--require-targets") || !["", "false", "0", "no"].contains(ci) { runs = 5 }
     output = root.appendingPathComponent(".uphill")
     var it = arguments.makeIterator()
     while let flag = it.next() {
@@ -31,6 +34,13 @@ struct Options {
       case "--only": only.insert(try value())
       case "--require-targets": gate = true
       case "--quality": quality = true
+      case "--no-default-budgets": starterBudgets = false
+      case "--deployment-target":
+        let target = try value()
+        guard target.range(of: #"^[0-9]{1,2}(\.[0-9]{1,2}){0,2}$"#, options: .regularExpression) != nil else {
+          throw Failure("Use a numeric iOS version, for example --deployment-target 15.0.")
+        }
+        deploymentTarget = target
       case "--metrickit": field = try path()
       case "--xcresult": result = try path()
       case "--runs":
@@ -40,6 +50,9 @@ struct Options {
       }
     }
     guard !(app != nil && (project != nil || scheme != nil)) else { throw Failure("Choose --app or --project, not both.") }
+    if deploymentTarget != nil && (app != nil || field != nil || result != nil) {
+      throw Failure("--deployment-target only applies when building an Xcode project or workspace.")
+    }
     if let baseline, baseline.standardizedFileURL == output.appendingPathComponent("report.json").standardizedFileURL {
       throw Failure("Keep the baseline separate from the output. Use --output <new directory>.")
     }
@@ -55,7 +68,9 @@ public enum Uphill {
       Run from an app directory on a Mac with Xcode 26+ and an iPhone simulator.
       Builds Release and installs on a simulator. Use a test simulator and account.
       --device NAME|UDID     Choose a simulator (default: booted iPhone or newest available)
-      --runs N               Samples per scenario (default 3, one is a smoke test)
+      --runs N               Samples per scenario (3 locally, 5 in CI or with --require-targets)
+      --deployment-target V  Override the iOS deployment target for this build only
+      --no-default-budgets   Skip starter limits (explicit and probe budgets still apply)
       --ready ID             Wait for an accessibility identifier after launch
       --scroll ID            Measure a swipe up and down on this element
       --only NAME            Select a suite, repeatable: \((["system"] + app.scenarios.map(\.name)).joined(separator: ", "))
@@ -76,7 +91,12 @@ public enum Uphill {
       var report = try measure(app, options)
       if let path = options.budgets {
         let budgets = try JSONDecoder().decode([String: Double].self, from: Data(contentsOf: path))
-        try report.setBudgets(budgets)
+        do { try report.setBudgets(budgets) }
+        catch { report.errors.append("Budgets: \(error)") }
+      }
+      if options.starterBudgets && options.field == nil && options.result == nil &&
+          (options.only.isEmpty || options.only.contains("system")) {
+        report.applyStarterBudgets()
       }
       let changes = try baseline.map { try report.compare($0) } ?? [:]
       try report.write(to: options.output, changes: changes)
@@ -110,7 +130,8 @@ public enum Uphill {
     let (id, sizes) = try app.install(product, simulator: simulator, scratch: scratch)
     let xcode = try execute("xcodebuild", ["-version"]).split(separator: "\n").joined(separator: " ")
     let build = (options.app == nil ? "Release" : "Prebuilt") + " · " + architecture + " · " + xcode
-    var report = Report(app: id, device: label, build: build)
+    let override = options.deploymentTarget.map { " · deployment target \($0)" } ?? ""
+    var report = Report(app: id, device: label, build: build + override)
     try report.append(sizes)
     report.notes.append("Simulator values are for same-host comparisons, not device timings or App Store download sizes.")
     if options.runs == 1 { report.notes.append("One sample. Repeat before drawing conclusions.") }
@@ -126,7 +147,9 @@ public enum Uphill {
           print("\(scenario.name) · \(index)/\(options.runs)")
           let rows = try scenario.measure(appID: id, simulator: simulator, base: app.environment)
           let current = Set(rows.map(\.key))
-          if let keys, keys != current { throw Failure("Measurements changed between runs.") }
+          if let keys, keys != current {
+            throw Failure("Measurements changed on run \(index). Missing: \(keys.subtracting(current).sorted()). Added: \(current.subtracting(keys).sorted()).")
+          }
           keys = current
           try report.append(rows, repeatRun: index > 1)
         }

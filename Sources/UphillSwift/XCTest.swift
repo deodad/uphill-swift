@@ -25,7 +25,25 @@ extension Report {
       "-parallel-testing-enabled", "NO", "-resultBundlePath", result.path, "test"],
       timeout: 300 + Double(options.runs) * 60, log: options.output.appendingPathComponent("xctest.log"))
     let raw = try testMetrics(result)
+    let id = app
+    try addMeasurements(raw, expected: options.runs, scroll: options.scroll != nil) {
+      print("Checking first presentation with direct simulator launches…")
+      return try simulatorFrames(simulator, bundle: id, environment: config.environment, runs: options.runs)
+    }
+    let marker = "UPHILL_AUDIT "
+    guard let record = log.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix(marker) }),
+          let data = Data(base64Encoded: String(record.dropFirst(marker.count))) else { throw Failure("Accessibility audit did not finish.") }
+    let issues = try JSONDecoder().decode([String: Int].self, from: data)
+    try append([Metric("Quality", "Initial screen accessibility issues", Double(issues.values.reduce(0, +)), "failures",
+                            target: 0, advice: "Review Dynamic Type, contrast, clipped text and labels in Accessibility Inspector.")])
+    for (name, count) in issues.sorted(by: { $0.key < $1.key }) {
+      try append([Metric("Quality", name, Double(count), "issues")])
+    }
+  }
+
+  mutating func addMeasurements(_ raw: [Test], expected: Int, scroll: Bool, fallback: () throws -> [Double]) throws {
     var seen = Set<String>()
+    var launchTimes: [Double] = []
     for test in raw {
       let launch = test.testIdentifier.contains("testLaunch")
       let scroll = test.testIdentifier.contains("testScroll")
@@ -37,9 +55,8 @@ extension Report {
         if id.contains("Clock.time.monotonic") {
           seen.insert(context)
           try append([Metric(launch ? "Startup" : "Responsiveness", context + " · XCTest wall time", samples.map { $0 * 1000 }, "ms")])
-        } else if launch && unit == "s" {
-          try append([Metric("Startup", metric.displayName, samples.map { $0 * 1000 }, "ms")])
-          seen.insert("First frame")
+        } else if launch && unit == "s" && (id + metric.displayName).localizedCaseInsensitiveContains("launch") {
+          launchTimes += samples.map { $0 * 1000 }
         } else if id.contains("CPU-") && id.hasSuffix(".time") {
           try append([Metric("Efficiency", context + " · CPU time", samples.map { $0 * 1000 }, "ms")])
         } else if id.hasSuffix(".physical_peak") || id.hasSuffix(".physical") || id.hasSuffix(".logical_writes") {
@@ -51,17 +68,24 @@ extension Report {
       }
     }
     notes.append("XCTest wall time includes automation and waiting for idle. It is not time to first frame.")
-    if !seen.contains("First frame") { notes.append("XCTest returned no first-frame sample on this simulator.") }
-    let marker = "UPHILL_AUDIT "
-    guard let record = log.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix(marker) }),
-          let data = Data(base64Encoded: String(record.dropFirst(marker.count))) else { throw Failure("Accessibility audit did not finish.") }
-    let issues = try JSONDecoder().decode([String: Int].self, from: data)
-    try append([Metric("Quality", "Initial screen accessibility issues", Double(issues.values.reduce(0, +)), "failures",
-                            target: 0, advice: "Review Dynamic Type, contrast, clipped text and labels in Accessibility Inspector.")])
-    for (name, count) in issues.sorted(by: { $0.key < $1.key }) {
-      try append([Metric("Quality", name, Double(count), "issues")])
+    if launchTimes.count == expected {
+      try append([Metric("Startup", "XCTest launch", launchTimes, "ms")])
+      notes.append("XCTest launch includes any extended launch tasks registered by the app.")
+    } else {
+      let frames: [Double]
+      do { frames = try fallback() }
+      catch {
+        notes.append("Simulator presentation capture failed: \(error)")
+        frames = []
+      }
+      if frames.count == expected {
+        try append([Metric("Startup", "Simulator first frame", frames, "ms")])
+        notes.append("Simulator first frame uses direct launches outside XCTest, paired by signpost and process. This is not device timing.")
+      } else {
+        notes.append("First frame unavailable: \(frames.count)/\(expected) simulator pairs, \(launchTimes.count)/\(expected) XCTest launch samples. No startup score. Try a device .xcresult or MetricKit export.")
+      }
     }
-    for key in ["Launch", "Resume"] + (options.scroll == nil ? [] : ["Scroll"]) where !seen.contains(key) {
+    for key in ["Launch", "Resume"] + (scroll ? ["Scroll"] : []) where !seen.contains(key) {
       throw Failure("No XCTest \(key) measurements. See xctest.log.")
     }
   }

@@ -43,25 +43,37 @@ swift build -c release --package-path "$HOME/uphill-swift"
 export PATH="$HOME/uphill-swift/.build/release:$PATH"
 ```
 
-By default, Uphill Swift looks for one Xcode project or workspace and a scheme of the same name. To choose a scheme or use a prebuilt simulator app:
+Uphill Swift uses the project or workspace in the current directory. If both have the same name, it prefers the workspace. It looks for a matching scheme, then a single scheme ending in “iOS”, then a sole remaining scheme. If the choice is ambiguous, it lists the alternatives instead of guessing.
+
+To choose a scheme or use a prebuilt simulator app:
 
 ```sh
 uphill-swift --project MyApp.xcodeproj --scheme MyApp --device "iPhone 17 Pro"
 uphill-swift --app /path/to/MyApp.app --ready inbox --scroll feed --runs 5
 ```
 
+If the project targets an older iOS version than the simulator SDK supports, the CLI prints the SDK minimum. Use that value with `--deployment-target` (for example, `--deployment-target 15.0`) for this build only. This can change which code paths run. Use the same override for both builds.
+
 ## Measurements
 
 | Question | How to measure it |
 | --- | --- |
-| How long does launch take? | The default suite measures launch and resume. Add `--ready inbox` to wait for an element with that accessibility identifier. |
+| How long does launch take? | The default suite measures launch and resume. Use `--ready inbox` to include the wait for that accessibility identifier in XCTest wall time, not the first-frame measurement. |
 | Does scrolling hitch? | Use `--scroll feed` to swipe a view up and down. XCTest reports CPU, memory, storage and hitch metrics where available. |
 | What makes the app large? | Inspect the simulator bundle, executable and largest items. These are not App Store download sizes. |
 | What did the accessibility audit catch? | The default suite audits the first screen. Expand a measurement to see its samples. |
 | How long does a specific action take? | [Time an interaction](#custom-interactions) inside a benchmark build with the optional Swift probe. |
 | What happens on real devices? | Import existing XCTest measurements with `--xcresult Run.xcresult` or a MetricKit export with `--metrickit payload.json`. Neither command rebuilds the app. |
 
-**Read the numbers in context.** XCTest wall time includes automation and idle waits. It isn’t time to first frame. Compare simulator results on the same Mac, simulator and OS. Use the same data and number of runs. The default is three runs. The report shows medians, except for failure counts, which show the worst run.
+### What counts as launch?
+
+- **XCTest launch** comes from [Apple’s launch metric](https://developer.apple.com/documentation/xctest/xctapplicationlaunchmetric). It may include extended launch work.
+- **Simulator first frame** is the fallback when XCTest omits that metric. The runner relaunches the app directly outside UI automation and pairs first-frame presentation events by signpost ID, installed executable and process ID. It discards the warm-up. These simulator events are not a stable API. If any measured launch lacks a unique pair, the report shows the coverage gap instead of scoring an estimate.
+- **XCTest wall time** includes automation, waiting for idle and any `--ready` check. It is never used as a substitute for launch. For user-facing estimates, confirm on a phone with [Instruments or field data](https://developer.apple.com/documentation/xcode/reducing-your-app-s-launch-time).
+
+### How many runs?
+
+The default is three locally and five with `CI=true` or `--require-targets`. An explicit `--runs` always wins. Use one run for a smoke test. Compare on the same Mac, simulator and OS with the same inputs. The report shows medians, except for failure counts, which use the worst run. **Mixed** means some samples passed and others missed the budget. Inspect the range and repeat before treating a change as a regression.
 
 For Swift packages, `--quality` also checks formatting and runs host tests with coverage. See `uphill-swift --help` for all options.
 
@@ -81,7 +93,18 @@ open .uphill/head/report.html
 
 ### Set a budget
 
-Copy a group and metric name from the report into `budgets.json`. Use the units shown in the report. For example, to cap the simulator bundle at 50 MB:
+The simulator suite starts with these editable guidelines. They are not Apple limits or predictions of device performance.
+
+| Measurement | Starting limit |
+| --- | ---: |
+| Simulator first frame or XCTest launch | 1,000 ms |
+| Resume CPU time | 100 ms |
+| Resume peak physical memory | 150,000 kB |
+| Simulator bundle | 100 MB |
+
+The initial-screen accessibility audit separately targets zero issues. The runner only scores available metrics in the expected units. Use `--no-default-budgets` to skip the starter limits while retaining explicit budgets and the accessibility check. Standalone probe runs and imported results don’t get these defaults.
+
+To add or replace a limit, copy a group and metric name from the report into `budgets.json`. Use the units shown in the report. For example, to cap the simulator bundle at 50 MB:
 
 ```json
 { "Footprint / Simulator bundle": 50 }
@@ -93,7 +116,7 @@ uphill-swift --budgets budgets.json --require-targets
 
 Each group score averages only metrics with budgets. Hitting a positive budget scores 90, and taking twice the budget scores 50. The exact limits decide whether the build passes, not the rounded scores.
 
-With `--require-targets`, a missed budget exits with code 2. Collection errors exit with code 1. Review reports and logs for local paths and app data before sharing.
+With `--require-targets`, a missed budget exits with code 2. Collection errors and requested budget keys without samples exit with code 1. A missing optional startup measurement is a warning unless you explicitly budget it. Review reports and logs for local paths and app data before sharing.
 
 ## Custom interactions
 

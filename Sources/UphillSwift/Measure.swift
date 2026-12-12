@@ -89,7 +89,7 @@ struct Report: Codable {
 extension Report {
   mutating func setBudgets(_ limits: [String: Double]) throws {
     let unknown = Set(limits.keys).subtracting(metrics.map(\.key))
-    if !unknown.isEmpty { throw Failure("Unknown metrics: \(unknown.sorted().joined(separator: ", "))") }
+    if !unknown.isEmpty { throw Failure("No samples for these budgets. Check the metric names and collection errors: \(unknown.sorted().joined(separator: ", "))") }
     metrics = try metrics.map { m in
       guard let limit = limits[m.key] else { return m }
       guard limit >= 0, limit.isFinite else { throw Failure("Invalid budget for \(m.key)") }

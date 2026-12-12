@@ -21,39 +21,33 @@ public struct App {
 
   func build(_ options: Options, output: URL) throws -> URL {
     if let app = options.app { return app }
-    let project: URL
-    if let specified = options.project {
-      project = specified
-    } else {
-      let projects = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-        .filter { ["xcodeproj", "xcworkspace"].contains($0.pathExtension) }
-      guard projects.count == 1, let first = projects.first else {
-        throw Failure("Choose an Xcode project with --project <path> --scheme <name>, or use --app <Simulator.app>.")
-      }
-      project = first
-    }
-    let name = options.scheme ?? scheme ?? project.deletingPathExtension().lastPathComponent
+    let project = try options.project ?? Schemes.project(in: fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil))
     let kind = project.pathExtension == "xcworkspace" ? "-workspace" : "-project"
+    let name: String
+    if let explicit = options.scheme ?? scheme {
+      name = explicit
+    } else {
+      let listing = try execute("xcodebuild", [kind, project.path, "-list", "-json"] + flags)
+      let schemes = try JSONDecoder().decode(Schemes.self, from: Data(listing.utf8))
+      name = try schemes.select(project.deletingPathExtension().lastPathComponent)
+    }
     let derived = root.appendingPathComponent(".build/xcode")
-    let args = [kind, project.path, "-scheme", name, "-configuration", "Release", "-destination",
+    var args = [kind, project.path, "-scheme", name, "-configuration", "Release", "-destination",
                 "generic/platform=iOS Simulator", "-derivedDataPath", derived.path,
                 "CODE_SIGNING_ALLOWED=NO", "ARCHS=" + architecture] + flags
+    if let target = options.deploymentTarget { args.append("IPHONEOS_DEPLOYMENT_TARGET=" + target) }
+    let json = try execute("xcodebuild", args + ["-showBuildSettings", "-json"])
+    let products = try JSONDecoder().decode([BuildTarget].self, from: Data(json.utf8))
+      .map(\.buildSettings).filter { $0.PRODUCT_TYPE == "com.apple.product-type.application" && $0.PLATFORM_NAME == "iphonesimulator" }
+    guard products.count == 1, let dir = products.first?.TARGET_BUILD_DIR, let file = products.first?.FULL_PRODUCT_NAME else {
+      throw Failure("Expected one iOS simulator app in \(name). Choose --scheme <name> or pass --app <simulator.app>.")
+    }
+    if let target = products.first?.IPHONEOS_DEPLOYMENT_TARGET, let sdk = products.first?.SDKROOT,
+       let minimum = BuildTarget.minimum(in: sdk) {
+      try BuildTarget.checkDeployment(target, minimum: minimum)
+    }
     print("Building \(name) for Simulator…")
     _ = try execute("xcodebuild", args + ["-quiet", "build"], timeout: 1800, log: output.appendingPathComponent("build.log"))
-    struct Target: Decodable {
-      struct Settings: Decodable {
-        let TARGET_BUILD_DIR: String?
-        let FULL_PRODUCT_NAME: String?
-        let PRODUCT_TYPE: String?
-      }
-      let buildSettings: Settings
-    }
-    let json = try execute("xcodebuild", args + ["-showBuildSettings", "-json"])
-    let products = try JSONDecoder().decode([Target].self, from: Data(json.utf8))
-      .map(\.buildSettings).filter { $0.PRODUCT_TYPE == "com.apple.product-type.application" }
-    guard products.count == 1, let dir = products.first?.TARGET_BUILD_DIR, let file = products.first?.FULL_PRODUCT_NAME else {
-      throw Failure("Expected one iOS application in scheme \(name). Pass --app <Simulator.app> instead.")
-    }
     return URL(fileURLWithPath: dir).appendingPathComponent(file)
   }
 

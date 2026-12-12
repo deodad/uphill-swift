@@ -14,6 +14,15 @@ extension Report {
     metrics.filter(\.missed).sorted { ($0.score ?? 100) < ($1.score ?? 100) }
   }
 
+  private var guidance: [String] {
+    var lines = notes.filter { $0.hasPrefix("First frame unavailable") }
+    let mixed = metrics.filter(\.mixed).count
+    if mixed > 0 {
+      lines.append("\(mixed) mixed result\(mixed == 1 ? "" : "s"). Samples crossed the budget. Repeat on the same host before calling a regression.")
+    }
+    return lines
+  }
+
   func write(to output: URL, changes: [String: Double]) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
@@ -22,8 +31,15 @@ extension Report {
     try html(changes).write(to: url, atomically: true, encoding: .utf8)
     print("\(app) · \(device)")
     print("\(metrics.count) measurements · \(misses.count) over budget · \(errors.count) errors")
-    for metric in misses.prefix(8) {
+    for line in guidance { print(line) }
+    for metric in metrics where metric.group == "Startup" && metric.target != nil {
+      print("  \(metric.key): \(number(metric.value)) \(metric.unit) · \(metric.samples.count) samples · budget \(number(metric.target ?? 0))")
+    }
+    for metric in misses.prefix(8) where metric.group != "Startup" {
       print("  \(metric.key): \(number(metric.value)) \(metric.unit) (budget \(number(metric.target ?? 0)))")
+    }
+    for metric in metrics where metric.mixed {
+      print("  Mixed: \(metric.key) · \(number(metric.samples.min() ?? 0))–\(number(metric.samples.max() ?? 0)) \(metric.unit)")
     }
     for message in errors { print("Failed: \(message)") }
     print("Report: \(url.path)")
@@ -60,11 +76,16 @@ extension Report {
         """
       for m in rows.sorted(by: { $0.missed != $1.missed ? $0.missed : $0.name < $1.name }) {
         let delta = changes[m.key].map { ($0 > 0 ? "+" : "") + number($0) } ?? "—"
+        let spread: String
+        if m.samples.count > 1, let low = m.samples.min(), let high = m.samples.max() {
+          let flag = m.mixed ? "<strong>Mixed</strong> · " : ""
+          spread = "<small>\(flag)\(m.samples.count) samples · \(number(low))–\(number(high)) \(escaped(m.unit))</small>"
+        } else { spread = "" }
         let samples = m.samples.map(number).joined(separator: ", ")
         let budget = m.target.map(number) ?? "—"
         let advice = m.advice.isEmpty ? "" : "<p>\(escaped(m.advice))</p>"
         sections += """
-          <tr><td><details><summary>\(escaped(m.name))</summary><p>Samples (\(escaped(m.unit))): \(samples)</p>\(advice)</details></td>
+          <tr><td><details><summary>\(escaped(m.name))</summary><p>Samples (\(escaped(m.unit))): \(samples)</p>\(advice)</details>\(spread)</td>
           <td class="\(m.missed ? "poor" : "")">\(m.missed ? "↑ " : "")\(number(m.value)) \(escaped(m.unit))</td>
           <td>\(budget)</td>\(comparison ? "<td>\(delta)</td>" : "")</tr>
           """
@@ -83,6 +104,7 @@ extension Report {
       for error in errors { body += "<p>\(escaped(error))</p>" }
       body += "</aside>"
     }
+    for line in guidance { body += "<p class='notice'>\(escaped(line))</p>" }
     if !gauges.isEmpty {
       body += """
         <nav aria-label="Scores by group">\(gauges)</nav>
@@ -115,7 +137,7 @@ extension Report {
       body += "<p>Each score averages the metrics with budgets in that group. Meeting a positive budget scores 90. Twice the budget scores 50. A zero budget scores 100 or 0. Longer bars indicate lower scores.</p>"
     }
     if comparison { body += "<p>Change is the current value minus the matching baseline, in the same units.</p>" }
-    for note in notes { body += "<p>\(escaped(note))</p>" }
+    for note in notes where !guidance.contains(note) { body += "<p>\(escaped(note))</p>" }
     body += "</footer>"
     return """
     <!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -158,7 +180,7 @@ extension Report {
     aside {padding:16px;border-left:3px solid var(--red);background:var(--soft)}
     nav,.scale {display:flex;justify-content:center;flex-wrap:wrap}
     nav {gap:28px 6px;margin:40px auto 24px}
-    .gauge {display:grid;justify-items:center;gap:10px;min-width:118px;flex:0 1 168px;font-weight:550;font-size:14px}
+    .gauge {display:grid;justify-items:center;gap:10px;min-width:112px;max-width:168px;flex:1 1 116px;font-weight:550;font-size:14px}
     .ring {
       position:relative;display:grid;place-items:center;width:96px;height:96px;
       color:var(--tone);font-size:33px;font-weight:600;letter-spacing:-.05em;
@@ -186,6 +208,9 @@ extension Report {
     th {font-weight:500;background:var(--soft);color:var(--dim)}
     th:first-child,td:first-child {text-align:left;white-space:normal;width:55%;min-width:128px}
     td.poor {color:var(--red);font-weight:600}
+    td small {display:block;margin:4px 0 0 16px;font-size:12px}
+    td small strong {color:var(--amber)}
+    .notice {background:var(--soft);padding:12px 16px;border-radius:6px}
     summary {cursor:pointer}
     details p {margin:6px 0 2px 16px}
     footer {border-top:1px solid var(--rule);padding-top:24px}
