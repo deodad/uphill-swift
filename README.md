@@ -77,16 +77,18 @@ If you try enough changes, one can look faster by luck. A **study** separates ex
 With two [instrumented simulator builds](Guide.md#custom-interactions):
 
 ```sh
-uphill-swift start Before.app --metric 'Responsiveness / Search' \
+uphill-swift start Before.app --action 'Responsiveness / Search to results' \
   --match 'Quality / Ordered IDs' --tolerance-ms 5
 uphill-swift trial After.app   # Repeat with other builds
 uphill-swift history           # Inspect the numbered trials
 uphill-swift confirm 1         # Choose once, then the study closes
 ```
 
+Measure the **whole action**, including setup. If there’s a smaller operation you also want to improve, add `--metric 'Responsiveness / Filter'`. Both must get faster. A faster filter cannot offset slower results. [Choose the sample count from reference noise](Guide.md#plan-for-noise) with `--calibrate-ms`.
+
 A trial win is provisional. Confirmation reinstalls the saved builds, collects new pairs and checks the results again. A faster search that returns the wrong contacts fails the ID check, even if the count is correct. Add `--holdout rename` at the start to [exercise a separate case](Guide.md#verify-one-winner) during confirmation.
 
-Try `make study` in this checkout for a complete study using the bundled app. The demo reorders the trails for confirmation.
+Try `make study` in this checkout for a complete study using the bundled app. The demo reorders the trails for confirmation. Run `make guardrails` to see a misleading speedup and a failed process rejected.
 
 ## Compare builds
 
@@ -99,6 +101,8 @@ uphill-swift --compare-probe Before.app --app After.app \
 ```
 
 Both must be simulator apps with the same bundle ID. Choose the smallest meaningful change first. The runner alternates install order and checks that each pair did the same work. It reports **faster**, **slower**, **within tolerance** or **inconclusive**. An invalid comparison gets no verdict. [Decision rules and exit codes](Guide.md#did-an-interaction-actually-get-faster)
+
+For independent evaluation, keep the study on a [separate runner](Guide.md#independent-runner). Return just the trial’s `feedback.json` to the optimizer.
 
 For an agent: “Read [SKILL.md](SKILL.md), optimize the interaction in this study, and nominate a trial. Leave confirmation to me.”
 

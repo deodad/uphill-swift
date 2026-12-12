@@ -95,7 +95,7 @@ Use a study when you will try multiple implementations. The app owns the workloa
 3. **Confirm once.** Pick one provisional win by number. Uphill takes new measurements on the same simulator with the saved builds. It never pools trial and confirmation samples. The winner needs a fresh faster verdict and all checks must pass. Once confirmation starts, even an error, interruption or inconclusive result closes this study. Use `history` to inspect it; don't keep restarting studies until one wins.
 
 ```sh
-uphill-swift start Reference.app --metric 'Responsiveness / Search' \
+uphill-swift start Reference.app --action 'Responsiveness / Search to results' \
   --match 'Quality / Ordered IDs' --tolerance-ms 5 --runs 12 --holdout rename
 uphill-swift trial Index.app
 uphill-swift trial IncrementalIndex.app
@@ -104,6 +104,22 @@ uphill-swift confirm 2
 ```
 
 Only `start` takes measurement options. Choose `--device` there if needed. Supply the primary metric, a nonnegative tolerance in milliseconds and at least one distinct `--match` key. Use multiple keys if necessary. The default is 12 pairs per trial and another 12 for confirmation (6–30 allowed). The [paired comparison rules](#did-an-interaction-actually-get-faster) apply independently each time. A study does not correct for repeated studies or guarantee independent samples on one Mac.
+
+### Define the action
+
+Start timing before the first work the user waits for. Stop when the result they need is usable. If you also select a component with `--metric`, **both** the component and `--action` must beat the tolerance. For compatibility, `--metric` alone treats that measurement as the entire action. Uphill can't detect work outside all the clocks you provide.
+
+In studies, every `Responsiveness` metric in `ms` with a target is also a guardrail. A candidate median above that target or a slower verdict for that clock blocks selection, even if a different clock got faster. A missing or changed interaction budget is invalid. Other diagnostics (such as display callback delay) remain advisory. Check them before accepting. A nonzero process exit, signal, timeout or unverifiable exit status invalidates a live probe even if the app printed valid JSON. Imported data does not prove a clean exit.
+
+### Plan for noise
+
+New studies run one extra pair (candidate then base) before measuring each stage. These first launches are saved as `warmup` in the recording and must pass correctness checks, but never vote. Use `--include-first` at start to omit the extra pair and include first launches in the decision. Neither mode flushes OS caches or simulates a fresh install. Existing studies without this setting keep their launch policy.
+
+Each comparison reports median changes separately for base-first and candidate-first pairs. If they disagree, investigate order effects. At 8 pairs the two-sided rule needs 8 wins, at 12 it needs 10. More pairs don't always lower the required fraction.
+
+Instead of `--runs`, supply `--calibrate-ms 16` if a 16 ms improvement is plausible and larger than your tolerance. Before seeing a candidate, Uphill runs 12 reference-versus-reference pairs. It rejects a directional verdict between identical builds. Otherwise it freezes a count for both stages and saves `calibration.json`. It never adds pairs after looking at the candidate.
+
+The estimate is a planning heuristic, not a guarantee. For each order it shifts the observed differences by the expected saving, then estimates the chance of clearing the tolerance with one added win and loss. For even counts from 12 to 30 it models independent pairs, requires a strict majority in each order and enough total wins for the sign test, then squares the one-stage probability. It picks the first count reaching 80% or warns and uses the best estimate. This models the action clock only, not the chance that other checks pass. Six observations per order are noisy. Correlation, app state and a different confirmation case can change the result.
 
 ### Give confirmation a different case
 
@@ -114,19 +130,30 @@ if ProcessInfo.processInfo.environment["UPHILL_CASE"] == "rename" {
     contacts.rename(0, to: "Sam")
     trace.recordCase("rename")
 }
-trace.begin("Search")
+trace.begin("Search to results")
 let results = contacts.search("sam")
-trace.end("Search")
+await showResultsAndWaitUntilReady(results)
+trace.end("Search to results", budgetMS: 100)
 trace.record(Metric("Quality", "Ordered IDs", results.map { Double($0.id) }, "id"))
 ```
 
-Use stable IDs exactly representable as doubles, or the bytes of a deterministic digest of the output. Compare the actual result, not the input. Measure through the relevant UI update if that's what you intend to claim. A missing case marker, empty sample array, changed IDs or nonzero failure check invalidates the comparison. The [demo](Tests/Fixture/Fixture.swift) shows the same pattern with reordered data.
+Use integer IDs with magnitude below 9007199254740992. Larger IDs can collide as doubles and are rejected for matched `id` metrics. For large identifiers use the bytes of a deterministic digest of the output. Compare the actual result, not the input. Measure through the relevant UI update if that's what you intend to claim. A missing case marker, empty sample array, changed IDs or nonzero failure check invalidates the comparison. The [demo](Tests/Fixture/Fixture.swift) shows the same pattern with reordered data.
 
 ### Evidence and ownership
 
 By default each command uses `.uphill/study`. Pass the same `--study DIRECTORY` to each command for a separate location. Start requires a new directory. The plan records the app, simulator ID, runtime, architecture, Xcode, metric, checks, tolerance, pair count, optional case and reference digest. The runner snapshots the reference and keeps provisional winners, so rebuilding in place is safe. Use ordinary simulator bundles without symlinks. Allow disk space for the snapshots.
 
-Each numbered trial and the confirmation have separate directories. Inspect `entry.json` for build and plan digests, `pairs.json` for completed captures, and `result.json` for the decision. Valid comparisons also write the usual reports. An interrupted attempt may have no result. Only `confirmation/result.json` with `decision: accepted` is a confirmed win. Trial and confirmation exit 0 for faster, 2 for slower, 3 for within tolerance or inconclusive, and 1 for invalid inputs, failures or incomplete measurements. Check the exit status before reading results.
+Each numbered trial and the confirmation have separate directories. Inspect `entry.json` for build and plan digests, `pairs.json` for completed captures, and `result.json` for the decision. Valid comparisons also write the usual reports. An interrupted attempt may have no result. Only `confirmation/result.json` with `decision: accepted` is a confirmed win. Trial and confirmation exit 0 only when all gates pass, 2 for a slowdown or a missed interaction budget, 3 for insufficient evidence, and 1 for invalid or incomplete measurements. Read the study decision and gate reasons, not just a component's timing verdict. Check the exit status before reading results.
+
+### Independent runner
+
+Keep the optimizer on a separate machine or account. The evaluator owns the CLI, plan, fixtures, builds, simulator and study directory. It takes a proposed source change, not optimizer-supplied measurements or shell commands. Review the change and build it with the same trusted probe in a disposable build environment. Keep the study and evaluator credentials out of that build. Run a fixed command on the evaluator, for example:
+
+```sh
+uphill-swift trial /runner/incoming/Candidate.app --study /runner/private/search
+```
+
+Send back only the new trial’s `feedback.json`. It carries the trial number, plan and candidate digests, summary timings and eligibility, not identifiers from the workload, raw samples, failure messages, paths, or the holdout. An early setup failure may leave no feedback. Keep diagnostics private. Only the evaluator runs `confirm N`, using its saved snapshot. Don’t give an optimizer arbitrary access to the runner or let it replace the probe. The app can observe the case it runs and can misreport results, so independently check behavior when evaluating untrusted changes.
 
 This is a local experiment log, not a sandbox. Digests catch accidental drift, but a writer with access to the files can rewrite the study. The case name is not secret. For independent evaluation, keep the harness and study on a trusted runner outside the optimizer’s writable checkout. Have the runner build the submitted code with the reviewed probe, expose only trial results and reserve confirmation for the reviewer. Archive the study privately; it includes binaries, identifiers and raw results. To compare future work to a confirmed build, start a new study with its saved `trial-N/Candidate.app`.
 

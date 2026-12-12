@@ -8,6 +8,7 @@ struct ProbeRecording: Codable {
 
   let app, device, build: String
   let pairs: [Pair]
+  var warmup: Pair?
 
   static func collect(count: Int, app: String, device: String, build: String,
                       measure: (Bool) throws -> [Metric]) throws -> ProbeRecording {
@@ -21,6 +22,34 @@ struct ProbeRecording: Codable {
     return ProbeRecording(app: app, device: device, build: build, pairs: pairs)
   }
 
+  static func validateIdentity(_ metric: Metric) throws {
+    if metric.unit.lowercased() == "id", metric.samples.contains(where: { abs($0) >= 9_007_199_254_740_992 || $0.rounded() != $0 }) {
+      throw Failure("\(metric.key): use a byte fingerprint for IDs outside the exact integer range.")
+    }
+  }
+
+  func validateWarmup(_ pair: Pair, metric: String, checks: [String]) throws {
+    guard pair.first == "candidate", let reference = pairs.first?.base else { throw Failure("Invalid warm-up order.") }
+    for rows in [pair.base, pair.candidate] {
+      var run = Report(app: app, device: device, build: build)
+      try run.append(rows)
+      let failures = rows.filter { $0.unit == "failures" }
+      guard failures.allSatisfy({ $0.samples.allSatisfy { $0 == 0 } }),
+            Set(failures.map(\.key)) == Set(reference.filter { $0.unit == "failures" }.map(\.key)),
+            let clock = rows.first(where: { $0.key == metric }), clock.unit == "ms",
+            clock.samples.count == 1, clock.samples[0] > 0,
+            clock.target == reference.first(where: { $0.key == metric })?.target else {
+        throw Failure("Warm-up failed or its measurements differ from the study.")
+      }
+      for key in checks {
+        guard let m = rows.first(where: { $0.key == key }),
+              let other = pair.base.first(where: { $0.key == key }),
+              m.samples == other.samples, m.unit == other.unit else { throw Failure("Warm-up: \(key) differs or is missing.") }
+        try Self.validateIdentity(m)
+      }
+    }
+  }
+
   func analyze(metric: String, match: Set<String>, tolerance: Double) throws -> Report {
     guard !app.isEmpty, !device.isEmpty, !build.isEmpty, (6...30).contains(pairs.count),
           tolerance.isFinite, tolerance >= 0, !match.contains(metric) else {
@@ -31,6 +60,9 @@ struct ProbeRecording: Codable {
     var target: Double?
     var qualityKeys: Set<String>?
     let checksToMatch = match.sorted()
+    if let warmup {
+      try validateWarmup(warmup, metric: metric, checks: checksToMatch)
+    }
     for (i, pair) in pairs.enumerated() {
       let label = "Pair \(i + 1)"
       guard pair.first == (i.isMultiple(of: 2) ? "base" : "candidate") else {
@@ -49,6 +81,7 @@ struct ProbeRecording: Codable {
         }
         for key in checksToMatch {
           guard let current = rows.first(where: { $0.key == key }) else { throw Failure("\(label): missing \(key) on \(side).") }
+          try Self.validateIdentity(current)
           if let ref = checks[key], ref.unit != current.unit || ref.samples != current.samples {
             throw Failure("\(label): \(key) differs. The builds did not do the same work.")
           }
@@ -116,21 +149,29 @@ struct ProbeComparison: Codable {
     let medians = [true, false].map { even in
       Metric("", "", differences.indices.filter { $0.isMultiple(of: 2) == even }.map { differences[$0] }, "ms").median
     }
-    // Count every trial, including ties, against a claimed directional change.
-    func consistent(_ count: Int) -> Bool {
-      let n = differences.count
-      guard count > n / 2 else { return false }
-      var term = 1.0, sum = 1.0
-      for k in 0..<(n - count) {
-        term *= Double(n - k) / Double(k + 1)
-        sum += term
-      }
-      return 2 * sum / exp2(Double(n)) <= 0.05
-    }
+    let threshold = Self.requiredWins(differences.count)
     if wins + losses == 0 { verdict = .withinTolerance }
-    else if consistent(wins) && medians.allSatisfy({ $0 < -toleranceMS }) { verdict = .faster }
-    else if consistent(losses) && medians.allSatisfy({ $0 > toleranceMS }) { verdict = .slower }
+    else if wins >= threshold && medians.allSatisfy({ $0 < -toleranceMS }) { verdict = .faster }
+    else if losses >= threshold && medians.allSatisfy({ $0 > toleranceMS }) { verdict = .slower }
     else { verdict = .inconclusive }
+  }
+
+  static func requiredWins(_ n: Int) -> Int {
+    var term = 1.0, sum = 1.0
+    for misses in 0...n {
+      if 2 * sum / exp2(Double(n)) > 0.05 { return n - misses + 1 }
+      term *= Double(n - misses) / Double(misses + 1)
+      sum += term
+    }
+    return n + 1
+  }
+
+  var byOrder: String {
+    let summaries = [0, 1].map { offset in
+      let values = stride(from: offset, to: deltas.count, by: 2).map { deltas[$0] }
+      return "\(offset == 0 ? "base" : "candidate") first \(number(Metric("", "", values, "ms").median)) ms"
+    }
+    return "Paired change by order: " + summaries.joined(separator: ", ") + ". Direction needs \(Self.requiredWins(deltas.count))/\(deltas.count) and agreement in both orders."
   }
 
   var medianDelta: Double { Metric("", "", deltas, "ms").median }
@@ -176,13 +217,23 @@ func probeBuild() throws -> String {
 }
 
 func collectProbes(_ base: URL, _ candidate: URL, appID: String, simulator: Simulator, label: String,
-                   build: String, runs: Int, environment: [String: String], compact: Bool) throws -> ProbeRecording {
+                   build: String, runs: Int, environment: [String: String], compact: Bool, warmup: Bool = false) throws -> ProbeRecording {
   let scenario = Scenario("probe", environment: ["UPHILL_TRACE": "1"])
-  var launches = 0
-  return try ProbeRecording.collect(count: runs, app: appID, device: label, build: build) { isBase in
-    if !compact { print("Pair \(launches / 2 + 1)/\(runs) · \(isBase ? "base" : "candidate")") }
-    launches += 1
+  func launch(_ isBase: Bool) throws -> [Metric] {
     _ = try simctl(["install", simulator.udid, (isBase ? base : candidate).path])
     return try scenario.measure(appID: appID, simulator: simulator, base: environment)
   }
+  var first: ProbeRecording.Pair?
+  if warmup {
+    let b = try launch(false)
+    first = try .init(first: "candidate", base: launch(true), candidate: b)
+  }
+  var launches = 0
+  var recording = try ProbeRecording.collect(count: runs, app: appID, device: label, build: build) { isBase in
+    if !compact { print("Pair \(launches / 2 + 1)/\(runs) · \(isBase ? "base" : "candidate")") }
+    launches += 1
+    return try launch(isBase)
+  }
+  recording.warmup = first
+  return recording
 }

@@ -14,15 +14,11 @@ extension Scenario {
     guard let pid = Int32(launch.split(separator: ":").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""), pid > 0 else {
       throw Failure("Could not identify the process for \(name).")
     }
-    let done = DispatchSemaphore(value: 0)
-    let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
-    source.setEventHandler { done.signal() }
-    source.setRegistrationHandler { if kill(pid, 0) != 0 { done.signal() } }
-    source.activate()
-    defer { source.cancel() }
-    if kill(pid, 0) == 0, done.wait(timeout: .now() + 300) == .timedOut {
-      _ = try? simctl(["terminate", simulator.udid, appID])
-      throw Failure("\(name) timed out. Finish the trace and exit in your benchmark build.")
+    do {
+      try ProbeExit.wait(pid: pid)
+    } catch {
+      if kill(pid, 0) == 0 { _ = try? simctl(["terminate", simulator.udid, appID]) }
+      throw error
     }
     guard fm.fileExists(atPath: log.path) else { throw Failure("No simulator output for \(name). Check simulator log access.") }
     let data = try Data(contentsOf: log)
